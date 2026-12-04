@@ -168,11 +168,7 @@ impl ChaoxingClient {
             return None;
         }
 
-        for fmt in [
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%d %H:%M",
-            "%Y/%m/%d %H:%M",
-        ] {
+        for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M"] {
             if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
                 return Some(dt);
             }
@@ -270,15 +266,16 @@ impl ChaoxingClient {
                 .next()
                 .map(|p| p.text().collect::<String>().trim().to_string())
                 .unwrap_or_default();
-            let spans: Vec<_> = option
-                .select(&Selector::parse("span").unwrap())
-                .collect();
-            let uncommitted = spans.first().map(|s| {
-                s.value()
-                    .attr("class")
-                    .map(|c| c.contains("status"))
-                    .unwrap_or(false)
-            }).unwrap_or(false);
+            let spans: Vec<_> = option.select(&Selector::parse("span").unwrap()).collect();
+            let uncommitted = spans
+                .first()
+                .map(|s| {
+                    s.value()
+                        .attr("class")
+                        .map(|c| c.contains("status"))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
             let course = spans
                 .get(1)
                 .map(|s| s.text().collect::<String>().trim().to_string())
@@ -607,10 +604,12 @@ impl ChaoxingClient {
             }
         }
         let mut work_list_map = HashMap::new();
-        for cid in needed {
-            if let Some(course) = course_map.get(&cid) {
-                work_list_map.extend(self.get_work_list(course));
-            }
+        let courses: Vec<_> = needed
+            .iter()
+            .filter_map(|cid| course_map.get(cid))
+            .collect();
+        for result in crate::clients::parallel_map(courses, |course| self.get_work_list(course)) {
+            work_list_map.extend(result);
         }
 
         for item in hw_items {

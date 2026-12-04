@@ -24,10 +24,15 @@ fn ketangpai_is_submitted(item: &Value) -> bool {
 }
 
 fn parse_endtime(item: &Value) -> Option<NaiveDateTime> {
-    let ts = item
-        .get("endtime")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
-    let secs = if ts > 1_000_000_000_000 { ts / 1000 } else { ts };
+    let ts = item.get("endtime").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })?;
+    let secs = if ts > 1_000_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    };
     DateTime::from_timestamp(secs, 0).map(|dt| dt.with_timezone(&Local).naive_local())
 }
 
@@ -97,9 +102,10 @@ impl KetangpaiClient {
     }
 
     fn get_courses(&self) -> io::Result<Vec<Value>> {
-        let token = self.token.as_deref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "课堂派未登录")
-        })?;
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "课堂派未登录"))?;
         let body = serde_json::json!({
             "isstudy": "1",
             "search": "",
@@ -151,101 +157,108 @@ impl KetangpaiClient {
     }
 
     fn fetch_homework(&self, require_complete: bool) -> io::Result<Vec<HomeworkItem>> {
-        let token = self.token.as_deref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "课堂派未登录")
-        })?;
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "课堂派未登录"))?;
         let mut homework = Vec::new();
         let courses = self.get_courses()?;
-        for course in courses {
-            let course_id = course.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if course_id.is_empty() {
-                continue;
-            }
-            let body = serde_json::json!({
-                "contenttype": 4,
-                "dirid": 0,
-                "lessonlink": [],
-                "sort": [],
-                "page": 1,
-                "limit": 50,
-                "desc": 3,
-                "courserole": 0,
-                "vtr_type": "",
-                "courseid": course_id,
-                "reqtimestamp": Self::timestamp_ms(),
-            });
-            let resp = match self
-                .client
-                .post(format!(
-                    "{}/FutureV2/CourseMeans/getCourseContent",
-                    Self::BASE_URL
-                ))
-                .header("Content-Type", "application/json;charset=UTF-8")
-                .header("token", token)
-                .json(&body)
-                .send()
-                .and_then(reqwest::blocking::Response::error_for_status)
-            {
-                Ok(r) => r,
-                Err(e) if require_complete => return Err(io::Error::other(e)),
-                Err(e) => {
-                    crate::hw_log!("[课堂派] 请求失败: {e}");
-                    continue;
+        let results =
+            crate::clients::parallel_map(courses, |course| -> io::Result<Vec<HomeworkItem>> {
+                let mut homework = Vec::new();
+                let course_id = course.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if course_id.is_empty() {
+                    return Ok(Vec::new());
                 }
-            };
-            let data: Value = match resp.json() {
-                Ok(v) => v,
-                Err(e) if require_complete => return Err(io::Error::other(e)),
-                Err(e) => {
-                    crate::hw_log!("[课堂派] 解析失败: {e}");
-                    continue;
-                }
-            };
-            if data.get("message").and_then(|v| v.as_str()) != Some("访问成功") {
-                if require_complete {
-                    return Err(io::Error::other("课堂派获取课程作业失败"));
-                }
-                continue;
-            }
-            let list = data
-                .pointer("/data/list")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let course_name = course
-                .get("coursename")
-                .or_else(|| course.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("未知课程")
-                .to_string();
-            for item in list {
-                let deadline = parse_endtime(&item);
-                let submitted = ketangpai_is_submitted(&item);
-                if submitted
-                    && deadline
-                        .map(|d| d < Local::now().naive_local())
-                        .unwrap_or(false)
+                let body = serde_json::json!({
+                    "contenttype": 4,
+                    "dirid": 0,
+                    "lessonlink": [],
+                    "sort": [],
+                    "page": 1,
+                    "limit": 50,
+                    "desc": 3,
+                    "courserole": 0,
+                    "vtr_type": "",
+                    "courseid": course_id,
+                    "reqtimestamp": Self::timestamp_ms(),
+                });
+                let resp = match self
+                    .client
+                    .post(format!(
+                        "{}/FutureV2/CourseMeans/getCourseContent",
+                        Self::BASE_URL
+                    ))
+                    .header("Content-Type", "application/json;charset=UTF-8")
+                    .header("token", token)
+                    .json(&body)
+                    .send()
+                    .and_then(reqwest::blocking::Response::error_for_status)
                 {
-                    continue;
+                    Ok(r) => r,
+                    Err(e) if require_complete => return Err(io::Error::other(e)),
+                    Err(e) => {
+                        crate::hw_log!("[课堂派] 请求失败: {e}");
+                        return Ok(Vec::new());
+                    }
+                };
+                let data: Value = match resp.json() {
+                    Ok(v) => v,
+                    Err(e) if require_complete => return Err(io::Error::other(e)),
+                    Err(e) => {
+                        crate::hw_log!("[课堂派] 解析失败: {e}");
+                        return Ok(Vec::new());
+                    }
+                };
+                if data.get("message").and_then(|v| v.as_str()) != Some("访问成功") {
+                    if require_complete {
+                        return Err(io::Error::other("课堂派获取课程作业失败"));
+                    }
+                    return Ok(Vec::new());
                 }
-                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let title = item
-                    .get("title")
+                let list = data
+                    .pointer("/data/list")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let course_name = course
+                    .get("coursename")
+                    .or_else(|| course.get("name"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("未知作业")
+                    .unwrap_or("未知课程")
                     .to_string();
-                let url = format!(
+                for item in list {
+                    let deadline = parse_endtime(&item);
+                    let submitted = ketangpai_is_submitted(&item);
+                    if submitted
+                        && deadline
+                            .map(|d| d < Local::now().naive_local())
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("未知作业")
+                        .to_string();
+                    let url = format!(
                     "https://w.ketangpai.com/homework?id={id}&courseId={course_id}&courseRole=0"
                 );
-                homework.push(HomeworkItem {
-                    title,
-                    course: course_name.clone(),
-                    deadline,
-                    platform: Self::PLATFORM.to_string(),
-                    submitted,
-                    url,
-                });
-            }
+                    homework.push(HomeworkItem {
+                        title,
+                        course: course_name.clone(),
+                        deadline,
+                        platform: Self::PLATFORM.to_string(),
+                        submitted,
+                        url,
+                    });
+                }
+                Ok(homework)
+            });
+        for result in results {
+            homework.extend(result?);
         }
         homework.sort_by_key(|h| h.deadline.unwrap_or(NaiveDateTime::MAX));
         crate::hw_log!("[课堂派] 共获取到 {} 项作业", homework.len());

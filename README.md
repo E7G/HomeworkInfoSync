@@ -7,17 +7,15 @@
 ## 功能
 
 - **多平台支持**：超星/学习通、课堂派、长江雨课堂
-- **Qt Widgets 图形界面（Rust + Qt6）**：原生 QWidget，冷启动快；打开即显示本地缓存，后台静默刷新
+- **CPUI 原生 CPU 渲染桌面界面**：不依赖 Qt 或 GPU 上下文；启动立即展示缓存，三个平台并行、课程请求限流并发，逐平台更新。
 - **扫码登录**：长江雨课堂支持微信扫码登录，凭证自动保存
 - **命令行模式**：`homework-remind` 适合脚本调用
-- **统计说明**：每次刷新后，在「日志」页底部附带与首页一致的数字说明（含分项核对、按平台分解），便于理解与排错
+- **统计说明**：同步日志显示平台状态和耗时，便于排错
 
 ## 环境要求
 
-- [Rust](https://rustup.rs/) 1.75+
-- **Qt 6**（含 Widgets、Gui 模块）
-  - Windows：安装 [Qt Online Installer](https://www.qt.io/download-qt-installer) 或 `winget install Qt.Qt.6`
-  - 设置环境变量 `CMAKE_PREFIX_PATH` 指向 Qt 安装目录（例如 `C:\Qt\6.8.0\msvc2019_64`）
+- [Rust](https://rustup.rs/) 1.89+（推荐最新 stable）
+- Windows MSVC 构建工具；无需 Qt SDK 或 Qt DLL。
 
 ## 快速开始
 
@@ -35,7 +33,7 @@ cp config.example.json target/release/config.json
 ./target/release/HomeworkSync.exe   # Windows
 ```
 
-首次打开会立即显示 `homework_cache.json` 中的缓存；已配置的平台会在后台自动刷新。
+首次打开立即展示本地缓存，后台并行获取新数据。每个平台完成即刷新列表；失败保留其缓存，成功空结果清除旧条目。打开期间默认每 5 分钟自动同步，可关闭。
 
 ### 配置
 

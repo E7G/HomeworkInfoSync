@@ -32,7 +32,9 @@ pub fn save_homework_cache(items: &[HomeworkItem]) -> std::io::Result<()> {
             .map(|h| HomeworkCacheItem {
                 title: h.title.clone(),
                 course: h.course.clone(),
-                deadline: h.deadline.map(|d| d.format("%Y-%m-%dT%H:%M:%S").to_string()),
+                deadline: h
+                    .deadline
+                    .map(|d| d.format("%Y-%m-%dT%H:%M:%S").to_string()),
                 platform: h.platform.clone(),
                 submitted: h.submitted,
                 url: h.url.clone(),
@@ -40,7 +42,14 @@ pub fn save_homework_cache(items: &[HomeworkItem]) -> std::io::Result<()> {
             .collect(),
     };
     let text = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
-    fs::write(cache_path(), text)
+    let path = cache_path();
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temporary, text)?;
+    let result = fs::rename(&temporary, &path);
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 pub fn load_homework_cache() -> (Vec<HomeworkItem>, Option<NaiveDateTime>) {

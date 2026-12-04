@@ -1,12 +1,12 @@
-use crate::cache::save_homework_cache;
+use crate::cache::{load_homework_cache, save_homework_cache};
 use crate::clients::{ChaoxingClient, KetangpaiClient, YuketangClient};
 use crate::config::{load_config, save_config, AppConfig};
-use crate::hw_log;
 use crate::log::{begin_capture, end_capture};
 use crate::models::HomeworkItem;
-use std::io::{self, Write};
+use std::{io, sync::mpsc, thread, time::Instant};
 
 pub type ProgressCallback = Box<dyn Fn(usize, usize, &str) + Send>;
+pub const PLATFORMS: [&str; 3] = ["超星", "课堂派", "长江雨课堂"];
 
 pub struct FetchResult {
     pub items: Vec<HomeworkItem>,
@@ -14,104 +14,153 @@ pub struct FetchResult {
     pub yuketang_session_expired: bool,
 }
 
-pub fn fetch_all_homework(progress: Option<ProgressCallback>) -> FetchResult {
-    begin_capture();
-    let result = fetch_all_homework_inner(progress);
-    let mut log = end_capture();
-    match result {
-        Ok((items, yuketang_session_expired)) => FetchResult {
-            items,
-            log,
-            yuketang_session_expired,
-        },
-        Err(e) => {
-            log.push_str(&format!("\n错误: {e}\n"));
-            FetchResult {
-                items: Vec::new(),
-                log,
-                yuketang_session_expired: false,
-            }
-        }
-    }
+#[derive(Clone, Debug)]
+pub struct PlatformUpdate {
+    pub platform: &'static str,
+    pub items: Vec<HomeworkItem>,
+    pub message: String,
+    pub failed: bool,
+    pub skipped: bool,
+    pub elapsed_ms: u128,
 }
 
-fn fetch_all_homework_inner(
-    progress: Option<ProgressCallback>,
-) -> io::Result<(Vec<HomeworkItem>, bool)> {
-    let config = load_config();
-    let mut all = Vec::new();
-    let mut yuketang_session_expired = false;
-    let steps = [
-        ("chaoxing", "超星"),
-        ("ketangpai", "课堂派"),
-        ("yuketang", "长江雨课堂"),
-    ];
+enum Outcome {
+    Disabled,
+    Success(Vec<HomeworkItem>),
+    Failed(io::Error),
+}
 
-    for (i, (key, label)) in steps.iter().enumerate() {
-        if let Some(ref cb) = progress {
-            cb(i, steps.len(), &format!("正在获取{label}..."));
+fn fetch_platform(i: usize, c: &AppConfig) -> io::Result<Outcome> {
+    let items = match i {
+        0 if c.chaoxing.enabled => {
+            let c = &c.chaoxing;
+            if c.user.is_empty() || c.password.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "请配置账号",
+                ));
+            }
+            let mut client = ChaoxingClient::new(&c.user, &c.password);
+            if !client.login()? {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "登录失败"));
+            }
+            client.get_homework()?
         }
+        1 if c.ketangpai.enabled => {
+            let c = &c.ketangpai;
+            if c.email.is_empty() || c.password.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "请配置账号",
+                ));
+            }
+            let mut client = KetangpaiClient::new(&c.email, &c.password);
+            if !client.login()? {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "登录失败"));
+            }
+            client.get_homework_for_sync()?
+        }
+        2 if c.yuketang.enabled => {
+            let c = &c.yuketang;
+            let client = YuketangClient::new(&c.csrftoken, &c.sessionid, &c.university_id);
+            if !client.is_logged_in() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "请扫码登录",
+                ));
+            }
+            client.get_homework_for_sync()?
+        }
+        _ => return Ok(Outcome::Disabled),
+    };
+    Ok(Outcome::Success(items))
+}
 
-        match *key {
-            "chaoxing" => {
-                let c = &config.chaoxing;
-                if c.enabled && !c.user.is_empty() && !c.password.is_empty() {
-                    let mut client = ChaoxingClient::new(&c.user, &c.password);
-                    if client.login()? {
-                        all.extend(client.get_homework()?);
-                    }
-                } else {
-                    hw_log!("[{label}] 未配置或未启用，跳过");
+pub fn fetch_all_homework(progress: Option<ProgressCallback>) -> FetchResult {
+    let mut done = 0;
+    if let Some(cb) = &progress {
+        cb(0, 3, "并行获取作业...");
+    }
+    fetch_streaming(load_config(), load_homework_cache().0, |u| {
+        done += 1;
+        if let Some(cb) = &progress {
+            cb(done, 3, &u.message);
+        }
+    })
+}
+
+/// Publish each platform as soon as it finishes. Failed sources retain their previous
+/// snapshot; successful empty results replace it. Disabled sources are removed.
+pub fn fetch_streaming(
+    config: AppConfig,
+    mut all: Vec<HomeworkItem>,
+    mut publish: impl FnMut(PlatformUpdate),
+) -> FetchResult {
+    let (tx, rx) = mpsc::channel();
+    let mut log = String::new();
+    let mut expired = false;
+    let mut any_success = false;
+    thread::scope(|scope| {
+        for i in 0..PLATFORMS.len() {
+            let tx = tx.clone();
+            let c = &config;
+            scope.spawn(move || {
+                let start = Instant::now();
+                begin_capture();
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch_platform(i, c)))
+                        .unwrap_or_else(|_| Err(io::Error::other("同步线程异常")))
+                        .unwrap_or_else(Outcome::Failed);
+                let _ = tx.send((i, outcome, end_capture(), start.elapsed().as_millis()));
+            });
+        }
+        drop(tx);
+        for (i, result, detail, elapsed_ms) in rx {
+            let platform = PLATFORMS[i];
+            log.push_str(&detail);
+            let (failed, skipped, message) = match result {
+                Outcome::Disabled => {
+                    all.retain(|h| h.platform != platform);
+                    (false, true, "未启用".to_string())
                 }
-            }
-            "ketangpai" => {
-                let c = &config.ketangpai;
-                if c.enabled && !c.email.is_empty() && !c.password.is_empty() {
-                    let mut client = KetangpaiClient::new(&c.email, &c.password);
-                    if client.login()? {
-                        all.extend(client.get_homework()?);
-                    }
-                } else {
-                    hw_log!("[{label}] 未配置或未启用，跳过");
+                Outcome::Success(items) => {
+                    any_success = true;
+                    let count = items.len();
+                    all.retain(|h| h.platform != platform);
+                    all.extend(items);
+                    (false, false, format!("已更新 · {count} 项"))
                 }
-            }
-            "yuketang" => {
-                let c = &config.yuketang;
-                let client = YuketangClient::new(
-                    &c.csrftoken,
-                    &c.sessionid,
-                    &c.university_id,
-                );
-                if client.is_logged_in() {
-                    match client.get_homework() {
-                        Ok(hw) => all.extend(hw),
-                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                            hw_log!("[{label}] {e}");
-                            yuketang_session_expired = true;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                } else if c.enabled {
-                    hw_log!("[{label}] 未登录，请在配置页扫码登录");
-                } else {
-                    hw_log!("[{label}] 未配置或未启用，跳过");
+                Outcome::Failed(e) => {
+                    expired |= i == 2 && e.kind() == io::ErrorKind::PermissionDenied;
+                    (true, false, format!("同步失败，保留缓存：{e}"))
                 }
-            }
-            _ => {}
+            };
+            all.sort_by_key(|h| h.deadline_sort_key());
+            log.push_str(&format!("[{platform}] {message} ({elapsed_ms} ms)\n"));
+            publish(PlatformUpdate {
+                platform,
+                items: all
+                    .iter()
+                    .filter(|h| h.platform == platform)
+                    .cloned()
+                    .collect(),
+                message: format!("{platform} · {message}"),
+                failed,
+                skipped,
+                elapsed_ms,
+            });
+        }
+    });
+    if any_success || !config.should_auto_refresh() {
+        if let Err(e) = save_homework_cache(&all) {
+            log.push_str(&format!("缓存保存失败：{e}\n"));
         }
     }
-
-    if let Some(ref cb) = progress {
-        cb(steps.len(), steps.len(), "获取完成");
+    FetchResult {
+        items: all,
+        log,
+        yuketang_session_expired: expired,
     }
-
-    if !all.is_empty() {
-        let _ = save_homework_cache(&all);
-    }
-
-    let _ = save_config(&config);
-    let _ = io::stdout().flush();
-    Ok((all, yuketang_session_expired))
 }
 
 pub fn save_yuketang_session(

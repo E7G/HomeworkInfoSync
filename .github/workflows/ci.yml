@@ -17,18 +17,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.3'
-          host: windows
-          target: desktop
-          arch: win64_msvc2022_64
-
       - name: Build GUI
         run: cargo build --release -p homework-app
-        env:
-          QMAKE: ${{ env.QT_ROOT_DIR }}/bin/qmake.exe
 
       - name: Build CLI
         run: cargo build --release -p homework-core --bin homework-remind

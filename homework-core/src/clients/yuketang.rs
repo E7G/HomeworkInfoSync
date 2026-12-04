@@ -61,7 +61,8 @@ fn yuketang_has_final_submit(act: &Value) -> bool {
         }
     }
     if let Some(user) = act.get("user") {
-        if json_timestamp_positive(user.get("submit_time")) || json_timestamp_positive(user.get("submitTime"))
+        if json_timestamp_positive(user.get("submit_time"))
+            || json_timestamp_positive(user.get("submitTime"))
         {
             return true;
         }
@@ -200,9 +201,9 @@ impl YuketangClient {
                 StdDuration::from_secs(15),
                 connect_async("wss://changjiang.yuketang.cn/wsapp/"),
             )
-                .await
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)?;
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
             let (mut write, mut read) = ws.split();
 
             write
@@ -226,10 +227,12 @@ impl YuketangClient {
                 if remaining.is_zero() || is_cancelled() {
                     break;
                 }
-                let Ok(msg) = tokio::time::timeout(
-                    remaining.min(StdDuration::from_millis(750)),
-                    read.next(),
-                ).await else { continue };
+                let Ok(msg) =
+                    tokio::time::timeout(remaining.min(StdDuration::from_millis(750)), read.next())
+                        .await
+                else {
+                    continue;
+                };
                 let text = match msg {
                     // The server periodically sends Ping/Pong/Binary keep-alive
                     // frames; ignore them and keep waiting for the scan rather
@@ -240,7 +243,8 @@ impl YuketangClient {
                         let _ = write.send(Message::Pong(payload)).await;
                         continue;
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_)))
+                    Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Binary(_)))
                     | Some(Ok(Message::Frame(_))) => continue,
                     // Close frame, stream end, or a transport error: stop.
                     Some(Ok(Message::Close(_))) | None => break,
@@ -255,7 +259,10 @@ impl YuketangClient {
                     let mut guard = result_ws.lock().unwrap();
                     guard.success = true;
                     guard.user_id = data.get("UserID").and_then(value_to_id_string);
-                    guard.auth = data.get("Auth").and_then(|v| v.as_str()).map(str::to_string);
+                    guard.auth = data
+                        .get("Auth")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                     let name = data.get("Name").and_then(|v| v.as_str()).unwrap_or("");
                     let school = data.get("School").and_then(|v| v.as_str()).unwrap_or("");
                     crate::hw_log!("[雨课堂] 扫码登录成功！姓名: {name}，学校: {school}");
@@ -371,7 +378,9 @@ impl YuketangClient {
     }
 
     fn parse_timestamp(ts: Option<&Value>) -> Option<NaiveDateTime> {
-        let raw = ts?.as_i64().or_else(|| ts.and_then(|v| v.as_str()?.parse().ok()))?;
+        let raw = ts?
+            .as_i64()
+            .or_else(|| ts.and_then(|v| v.as_str()?.parse().ok()))?;
         let val = if raw > 1_000_000_000_000 {
             raw / 1000
         } else {
@@ -402,7 +411,10 @@ impl YuketangClient {
         let resp = req.send().map_err(io::Error::other)?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, Self::SESSION_EXPIRED_MSG));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                Self::SESSION_EXPIRED_MSG,
+            ));
         }
         let resp = resp.error_for_status().map_err(io::Error::other)?;
         let data: Value = resp.json().map_err(io::Error::other)?;
@@ -427,10 +439,7 @@ impl YuketangClient {
             let (Some(course_info), Some(classroom_id)) = (course_info, classroom_id) else {
                 continue;
             };
-            if let Some(end_time) = item
-                .get("end_time")
-                .or_else(|| course_info.get("end_time"))
-            {
+            if let Some(end_time) = item.get("end_time").or_else(|| course_info.get("end_time")) {
                 if let Some(end_dt) = Self::parse_timestamp(Some(end_time)) {
                     if end_dt < now {
                         continue;
@@ -469,104 +478,120 @@ impl YuketangClient {
 
     fn fetch_homework(&self, require_complete: bool) -> io::Result<Vec<HomeworkItem>> {
         let mut homework = Vec::new();
-        for course in self.get_courses()? {
-            let url = format!(
+        let results = crate::clients::parallel_map(
+            self.get_courses()?,
+            |course| -> io::Result<Vec<HomeworkItem>> {
+                let mut homework = Vec::new();
+                let url = format!(
                 "https://changjiang.yuketang.cn/v2/api/web/logs/learn/{}?actype=5&page=0&offset=50&sort=-1",
                 course.classroom_id
             );
-            let mut req = self.client.get(&url);
-            for (k, v) in self.api_headers(&course.classroom_id) {
-                req = req.header(k, v);
-            }
-            let resp = match req.send() {
-                Ok(r) => r,
-                Err(e) if require_complete => return Err(io::Error::other(e)),
-                Err(e) => {
-                    crate::hw_log!(
-                        "[长江雨课堂] 获取课程 '{}' 作业时出错: {e}",
-                        course.course_name
-                    );
-                    continue;
+                let mut req = self.client.get(&url);
+                for (k, v) in self.api_headers(&course.classroom_id) {
+                    req = req.header(k, v);
                 }
-            };
-            let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-                if require_complete {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, Self::SESSION_EXPIRED_MSG));
-                }
-                continue;
-            }
-            if require_complete && !status.is_success() {
-                return Err(io::Error::other("雨课堂获取课程作业失败"));
-            }
-            let data: Value = match resp.json() {
-                Ok(v) => v,
-                Err(e) if require_complete => return Err(io::Error::other(e)),
-                Err(e) => {
-                    crate::hw_log!(
-                        "[长江雨课堂] 获取课程 '{}' 作业时出错: {e}",
-                        course.course_name
-                    );
-                    continue;
-                }
-            };
-            if require_complete && Self::is_session_expired(status, &data) {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, Self::SESSION_EXPIRED_MSG));
-            }
-            for act in data
-                .pointer("/data/activities")
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-            {
-                let submitted = yuketang_is_submitted(act);
-                let title = act
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("未知作业")
-                    .to_string();
-                let courseware_id = act
-                    .get("courseware_id")
-                    .map(|v| v.to_string().trim_matches('"').to_string())
-                    .unwrap_or_default();
-                let mut deadline = Self::parse_timestamp(act.get("end_time"))
-                    .or_else(|| Self::parse_timestamp(act.get("close_time")))
-                    .or_else(|| Self::parse_timestamp(act.get("deadline")));
-                if deadline.is_none() {
-                    if let (Some(begin), Some(duration)) = (
-                        Self::parse_timestamp(act.get("begin_time")),
-                        act.get("duration").and_then(|v| v.as_i64()),
-                    ) {
-                        deadline = begin.checked_add_signed(Duration::seconds(duration));
+                let resp = match req.send() {
+                    Ok(r) => r,
+                    Err(e) if require_complete => return Err(io::Error::other(e)),
+                    Err(e) => {
+                        crate::hw_log!(
+                            "[长江雨课堂] 获取课程 '{}' 作业时出错: {e}",
+                            course.course_name
+                        );
+                        return Ok(Vec::new());
                     }
-                }
-                if submitted
-                    && deadline
-                        .map(|d| d < Local::now().naive_local())
-                        .unwrap_or(false)
-                {
-                    continue;
-                }
-                let url = if courseware_id.is_empty() {
-                    format!(
-                        "https://changjiang.yuketang.cn/v2/web/studentLog/{}",
-                        course.classroom_id
-                    )
-                } else {
-                    format!(
-                        "https://changjiang.yuketang.cn/v2/web/trans/{}/{}?status=1",
-                        course.classroom_id, courseware_id
-                    )
                 };
-                homework.push(HomeworkItem {
-                    title,
-                    course: course.course_name.clone(),
-                    deadline,
-                    platform: Self::PLATFORM.to_string(),
-                    submitted,
-                    url,
-                });
-            }
+                let status = resp.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                {
+                    if require_complete {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            Self::SESSION_EXPIRED_MSG,
+                        ));
+                    }
+                    return Ok(Vec::new());
+                }
+                if require_complete && !status.is_success() {
+                    return Err(io::Error::other("雨课堂获取课程作业失败"));
+                }
+                let data: Value = match resp.json() {
+                    Ok(v) => v,
+                    Err(e) if require_complete => return Err(io::Error::other(e)),
+                    Err(e) => {
+                        crate::hw_log!(
+                            "[长江雨课堂] 获取课程 '{}' 作业时出错: {e}",
+                            course.course_name
+                        );
+                        return Ok(Vec::new());
+                    }
+                };
+                if require_complete && Self::is_session_expired(status, &data) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        Self::SESSION_EXPIRED_MSG,
+                    ));
+                }
+                for act in data
+                    .pointer("/data/activities")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    let submitted = yuketang_is_submitted(act);
+                    let title = act
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("未知作业")
+                        .to_string();
+                    let courseware_id = act
+                        .get("courseware_id")
+                        .map(|v| v.to_string().trim_matches('"').to_string())
+                        .unwrap_or_default();
+                    let mut deadline = Self::parse_timestamp(act.get("end_time"))
+                        .or_else(|| Self::parse_timestamp(act.get("close_time")))
+                        .or_else(|| Self::parse_timestamp(act.get("deadline")));
+                    if deadline.is_none() {
+                        if let (Some(begin), Some(duration)) = (
+                            Self::parse_timestamp(act.get("begin_time")),
+                            act.get("duration").and_then(|v| v.as_i64()),
+                        ) {
+                            deadline = begin.checked_add_signed(Duration::seconds(duration));
+                        }
+                    }
+                    if submitted
+                        && deadline
+                            .map(|d| d < Local::now().naive_local())
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let url = if courseware_id.is_empty() {
+                        format!(
+                            "https://changjiang.yuketang.cn/v2/web/studentLog/{}",
+                            course.classroom_id
+                        )
+                    } else {
+                        format!(
+                            "https://changjiang.yuketang.cn/v2/web/trans/{}/{}?status=1",
+                            course.classroom_id, courseware_id
+                        )
+                    };
+                    homework.push(HomeworkItem {
+                        title,
+                        course: course.course_name.clone(),
+                        deadline,
+                        platform: Self::PLATFORM.to_string(),
+                        submitted,
+                        url,
+                    });
+                }
+                Ok(homework)
+            },
+        );
+        for result in results {
+            homework.extend(result?);
         }
         crate::hw_log!("[长江雨课堂] 共获取到 {} 项作业", homework.len());
         Ok(homework)
@@ -592,10 +617,7 @@ pub fn render_qr_png(url: &str) -> io::Result<Vec<u8>> {
     let image = code.render::<Luma<u8>>().min_dimensions(200, 200).build();
     let mut buf = Vec::new();
     image
-        .write_to(
-            &mut std::io::Cursor::new(&mut buf),
-            image::ImageFormat::Png,
-        )
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
         .map_err(io::Error::other)?;
     Ok(buf)
 }
