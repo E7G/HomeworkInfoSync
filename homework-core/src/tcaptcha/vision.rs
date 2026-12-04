@@ -131,6 +131,7 @@ pub fn locate_chars(img_bytes: &[u8], targets: &[char]) -> Result<Vec<(i32, i32)
     let matcher = matcher()?;
     let font =
         FontArc::try_from_slice(FONT).map_err(|e| CaptchaError::Solve(format!("字体: {}", e)))?;
+    let mut match_state = matcher.spawn().map_err(|e| CaptchaError::Solve(format!("Siamese state: {e}")))?;
     let mut result = Vec::new();
     let mut used = vec![false; kept.len()];
     for ch in targets {
@@ -153,7 +154,7 @@ pub fn locate_chars(img_bytes: &[u8], targets: &[char]) -> Result<Vec<(i32, i32)
             let a = prep(&crop);
             let bb = prep(&ref_img);
             let ins = tract_onnx::prelude::tvec!(a.clone().into(), bb.into());
-            if let Ok(o) = matcher.run(ins) {
+            if let Ok(o) = match_state.run(ins) {
                 if let Ok(v) = o[0].to_plain_array_view::<f32>() {
                     let s = *v.iter().next().unwrap_or(&-1.0);
                     if s > best.0 {

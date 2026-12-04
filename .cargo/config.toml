@@ -1,0 +1,6 @@
+# tract-onnx 的 Siamese 字符匹配模型含 138 个 Conv，通用编译会退化到标量内核，
+# 实测单次登录 OCR 匹配需 72 秒；启用 AVX2 内核后降到 8.6 秒。
+# x86-64-v3 = AVX2 + FMA + BMI1/2，兼容 2013 年后的主流 x86-64 CPU。
+# 仅作用于 Windows 原生 target，不影响 Android 交叉编译。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

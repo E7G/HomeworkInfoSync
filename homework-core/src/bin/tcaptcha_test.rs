@@ -1,17 +1,26 @@
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     match mode.as_str() {
-        "--solve" => match homework_core::tcaptcha::solve() {
-            Ok(ticket) => println!(
+        "--solve" => {
+            let started = std::time::Instant::now();
+            let last = std::cell::Cell::new(std::time::Instant::now());
+            let result = homework_core::tcaptcha::solve_with_progress(&|stage| {
+                let now = std::time::Instant::now();
+                eprintln!("[total={}ms delta={}ms] {}", started.elapsed().as_millis(), (now - last.get()).as_millis(), stage);
+                last.set(now);
+            });
+            match result {
+                Ok(ticket) => println!(
                 "CAPTCHA_OK ticket_len={} randstr_len={}",
                 ticket.ticket.len(),
                 ticket.randstr.len()
             ),
-            Err(e) => {
-                eprintln!("CAPTCHA_ERR {e}");
-                std::process::exit(1);
+                Err(e) => {
+                    eprintln!("CAPTCHA_ERR {e}");
+                    std::process::exit(1);
+                }
             }
-        },
+        }
         "--login-probe" => {
             match homework_core::tcaptcha::login_password("__probe__", "__probe_pass__") {
                 Ok(result) => println!(

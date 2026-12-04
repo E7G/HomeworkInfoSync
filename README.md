@@ -15,6 +15,7 @@
 ## 环境要求
 
 - [Rust](https://rustup.rs/) 1.89+（推荐最新 stable）
+- Windows 10/11 x86-64，CPU 需支持 AVX2（2013 年后的主流处理器）；账号密码登录的内置识别模型依赖此指令集加速，AVX2 让验证码识别从约 80 秒降到约 9 秒，不支持的 CPU 无法运行 Windows 桌面版。
 - Windows MSVC 构建工具；无需 Qt SDK 或 Qt DLL。
 
 ## 快速开始

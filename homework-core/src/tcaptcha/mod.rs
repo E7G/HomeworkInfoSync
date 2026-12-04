@@ -129,21 +129,83 @@ fn prehandle(client: &reqwest::blocking::Client) -> Result<(Prehandle, String), 
     Ok((pre, tdc_path))
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// md5(prefix + n) 必须在服务端给定的迭代上限内命中目标摘要。
+/// 逐字节比较摘要、复用缓冲区并多线程并行，比逐次字符串分配 + hex 编码快两个数量级。
 fn solve_pow(cfg: &PowCfg) -> Result<String, CaptchaError> {
     use md5::{Digest, Md5};
-    for n in 0..2_000_000u64 {
-        let mut h = Md5::new();
-        h.update(format!("{}{}", cfg.prefix, n));
-        if h.finalize()
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<String>()
-            == cfg.md5
-        {
-            return Ok(format!("{}{}", cfg.prefix, n));
-        }
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let raw = cfg.md5.as_bytes();
+    if raw.len() != 32 {
+        return Err(CaptchaError::Solve(format!("PoW 目标 MD5 格式异常: {}", cfg.md5)));
     }
-    Err(CaptchaError::Solve("PoW 超出迭代上限".into()))
+    let mut target = [0u8; 16];
+    for i in 0..16 {
+        let hi = hex_val(raw[i * 2])
+            .ok_or_else(|| CaptchaError::Solve("PoW 目标 MD5 含非法字符".into()))?;
+        let lo = hex_val(raw[i * 2 + 1])
+            .ok_or_else(|| CaptchaError::Solve("PoW 目标 MD5 含非法字符".into()))?;
+        target[i] = hi << 4 | lo;
+    }
+
+    const LIMIT: u64 = 2_000_000;
+    let found = AtomicU64::new(u64::MAX);
+    let stop = AtomicBool::new(false);
+    let prefix = cfg.prefix.as_bytes();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16) as u64;
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let (found, stop, target) = (&found, &stop, &target);
+            scope.spawn(move || {
+                let mut buf = Vec::with_capacity(prefix.len() + 20);
+                buf.extend_from_slice(prefix);
+                let base = buf.len();
+                let mut h = Md5::new();
+                let mut digits = [0u8; 20];
+                let mut n = t;
+                while n < LIMIT && !stop.load(Ordering::Relaxed) {
+                    buf.truncate(base);
+                    let mut x = n;
+                    let mut i = digits.len();
+                    loop {
+                        i -= 1;
+                        digits[i] = b'0' + (x % 10) as u8;
+                        x /= 10;
+                        if x == 0 {
+                            break;
+                        }
+                    }
+                    buf.extend_from_slice(&digits[i..]);
+                    h.update(&buf);
+                    if &h.finalize_reset()[..] == &target[..] {
+                        found.store(n, Ordering::Relaxed);
+                        stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    n += threads;
+                }
+            });
+        }
+    });
+
+    let n = found.load(Ordering::Relaxed);
+    if n == u64::MAX {
+        Err(CaptchaError::Solve("PoW 超出迭代上限".into()))
+    } else {
+        Ok(format!("{}{}", cfg.prefix, n))
+    }
 }
 
 /// 进度回调：登录各阶段的中文提示，直接展示在桌面 GUI。

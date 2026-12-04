@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "homework-app"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "cpui",
  "homework-core",
