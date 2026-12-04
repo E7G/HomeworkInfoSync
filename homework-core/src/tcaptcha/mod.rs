@@ -146,11 +146,22 @@ fn solve_pow(cfg: &PowCfg) -> Result<String, CaptchaError> {
     Err(CaptchaError::Solve("PoW 超出迭代上限".into()))
 }
 
+/// 进度回调：登录各阶段的中文提示，直接展示在桌面 GUI。
+pub type ProgressFn<'a> = dyn Fn(&str) + 'a;
+
 /// 求解防水墙，失败时最多重新获取 3 次挑战。
 pub fn solve() -> Result<Ticket, CaptchaError> {
+    solve_with_progress(&|_| {})
+}
+
+pub fn solve_with_progress(progress: &ProgressFn<'_>) -> Result<Ticket, CaptchaError> {
     let mut last_error = None;
     for attempt in 0..3 {
-        match solve_once() {
+        if attempt > 0 {
+            progress(&format!("验证码校验未通过，正在重试（{}/3）…", attempt + 1));
+            std::thread::sleep(std::time::Duration::from_millis(350 * attempt as u64));
+        }
+        match solve_once(progress) {
             Ok(ticket) => return Ok(ticket),
             Err(error @ CaptchaError::Parse(_)) | Err(error @ CaptchaError::Rsa(_)) => {
                 return Err(error);
@@ -168,7 +179,8 @@ pub fn solve() -> Result<Ticket, CaptchaError> {
     Err(last_error.unwrap_or_else(|| CaptchaError::Solve("验证码求解失败".into())))
 }
 
-fn solve_once() -> Result<Ticket, CaptchaError> {
+fn solve_once(progress: &ProgressFn<'_>) -> Result<Ticket, CaptchaError> {
+    progress("正在连接腾讯防水墙…");
     let client = http_client()?;
     let (pre, tdc_path) = prehandle(&client)?;
     let cfg: CommCfg = serde_json::from_value(
@@ -237,6 +249,7 @@ fn solve_once() -> Result<Ticket, CaptchaError> {
         ));
     }
 
+    progress("正在生成浏览器指纹…");
     let tdc_url = resolve_captcha_url(&tdc_path);
     let tdc_src = client
         .get(&tdc_url)
@@ -248,6 +261,7 @@ fn solve_once() -> Result<Ticket, CaptchaError> {
         .map_err(|e| CaptchaError::Network(format!("TDC response body: {e}")))?;
     let fp = tdc::collect(&tdc_src).map_err(|e| CaptchaError::Solve(format!("TDC: {}", e)))?;
 
+    progress("正在识别验证码文字…");
     let img_url = resolve_captcha_url(img_url);
     let img_bytes = client
         .get(&img_url)
@@ -260,6 +274,7 @@ fn solve_once() -> Result<Ticket, CaptchaError> {
     let coords = vision::locate_chars(&img_bytes, &targets)
         .map_err(|e| CaptchaError::Solve(format!("OCR: {}", e)))?;
 
+    progress("正在校验验证码答案…");
     let pow_answer = solve_pow(&cfg.pow_cfg)?;
     let ans: Vec<serde_json::Value> = coords.iter().enumerate()
         .map(|(i, (x, y))| serde_json::json!({"elem_id": i+1, "type": "DynAnswerType_POS", "data": format!("{},{}", x, y)})).collect();
@@ -335,7 +350,17 @@ pub struct LoginResult {
     pub sessionid: String,
 }
 pub fn login_password(uname: &str, password: &str) -> Result<LoginResult, CaptchaError> {
-    let ticket = solve()?;
+    login_password_with_progress(uname, password, &|_| {})
+}
+
+pub fn login_password_with_progress(
+    uname: &str,
+    password: &str,
+    progress: &ProgressFn<'_>,
+) -> Result<LoginResult, CaptchaError> {
+    progress("正在获取防水墙票据…");
+    let ticket = solve_with_progress(progress)?;
+    progress("正在加密密码并提交登录…");
     let kind = if uname.contains('@') { "E" } else { "PP" };
     let body = serde_json::json!({
         "type": kind, "name": uname,

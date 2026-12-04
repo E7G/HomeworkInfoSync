@@ -144,6 +144,17 @@ impl YuketangClient {
     /// The password is used only for this call and is never written to AppConfig.
     #[cfg(feature = "desktop-tcaptcha")]
     pub fn login_password(&mut self, username: &str, password: &str) -> io::Result<bool> {
+        self.login_password_with_progress(username, password, &|_| {})
+    }
+
+    /// Same flow with a callback that reports the current stage to the UI.
+    #[cfg(feature = "desktop-tcaptcha")]
+    pub fn login_password_with_progress(
+        &mut self,
+        username: &str,
+        password: &str,
+        progress: &dyn Fn(&str),
+    ) -> io::Result<bool> {
         let username = username.trim();
         if username.is_empty() || password.is_empty() {
             return Err(io::Error::new(
@@ -152,8 +163,10 @@ impl YuketangClient {
             ));
         }
 
-        let result =
-            crate::tcaptcha::login_password(username, password).map_err(io::Error::other)?;
+        let result = crate::tcaptcha::login_password_with_progress(username, password, &|stage| {
+            progress(stage)
+        })
+        .map_err(io::Error::other)?;
         if !result.success {
             let detail = if result.msg.trim().is_empty() {
                 format!("服务端状态码 {}", result.status_code)

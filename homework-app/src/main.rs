@@ -27,6 +27,7 @@ enum Event {
     Qr(Vec<u8>),
     Login(Result<Option<AppConfig>, String>),
     PasswordLogin(Result<Option<AppConfig>, String>),
+    LoginProgress(String),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RainSession {
@@ -50,7 +51,7 @@ impl RainSession {
             Self::Missing => "未登录",
             Self::Unverified => "已保存会话 · 待验证",
             Self::Verified => "已登录",
-            Self::Expired => "会话已失效 · 请重新扫码",
+            Self::Expired => "会话已失效 · 请重新登录",
         }
     }
 }
@@ -83,6 +84,7 @@ struct Dashboard {
     rain_session: RainSession,
     password: String,
     remember_password: bool,
+    login_started: Option<Instant>,
     first: bool,
     last_attempt: Instant,
     appearance: Appearance,
@@ -99,6 +101,7 @@ impl Dashboard {
             }
         }
         let rain_session = RainSession::from_config(&config);
+        std::thread::spawn(homework_core::tcaptcha::vision::warmup);
         Self {
             items,
             draft: config.clone(),
@@ -125,6 +128,7 @@ impl Dashboard {
                 .map(|(_, password)| password)
                 .unwrap_or_default(),
             remember_password: false,
+            login_started: None,
             first: true,
             last_attempt: Instant::now(),
             appearance: Appearance::System,
@@ -172,6 +176,9 @@ impl Dashboard {
         }
         for e in events {
             match e {
+                Event::LoginProgress(stage) => {
+                    self.qr_status = stage;
+                }
                 Event::Platform(u) => {
                     self.items.retain(|h| h.platform != u.platform);
                     self.items.extend(u.items);
@@ -227,6 +234,7 @@ impl Dashboard {
                     }
                 }
                 Event::Login(result) | Event::PasswordLogin(result) => {
+                    self.login_started = None;
                     self.qr_cancel = None;
                     self.qr = None;
                     self.rx = None;
@@ -318,14 +326,22 @@ impl Dashboard {
         }
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        self.qr_status = "正在通过账号密码登录长江雨课堂…".into();
+        self.login_started = Some(Instant::now());
+        self.qr_status = "正在准备登录…".into();
         let mut cfg = self.config.clone();
+        let progress_tx = tx.clone();
+        let progress_wake = wake.clone();
+        let started = Instant::now();
         thread::spawn(move || {
             let mut password = password;
             let result = (|| {
                 let mut client = YuketangClient::new("", "", &cfg.yuketang.university_id);
                 client
-                    .login_password(&username, &password)
+                    .login_password_with_progress(&username, &password, &|stage| {
+                        let _ = progress_tx.send(Event::LoginProgress(stage.to_string()));
+                        let _ = started;
+                        progress_wake.wake();
+                    })
                     .map_err(|e| e.to_string())?;
                 client.verify_session().map_err(|e| format!("登录成功但会话验证失败：{e}"))?;
                 save_yuketang_session(
@@ -697,11 +713,17 @@ impl Dashboard {
                 if let Some(qr) = &self.qr {
                     ui.image(qr).size(220, 220);
                 }
-                ui.text(&self.qr_status).muted();
-                if ui.button("用浏览器打开官方账号登录").clicked() {
-                    open_link(YuketangClient::LOGIN_URL);
+                if let Some(started) = self.login_started {
+                    ui.text(format!(
+                        "{} · 用时 {:.1} 秒",
+                        self.qr_status,
+                        started.elapsed().as_secs_f32()
+                    ))
+                    .muted();
+                } else {
+                    ui.text(&self.qr_status).muted();
                 }
-                ui.text("账号密码登录无需 WebView：内置防水墙求解与 RSA 加密，成功后自动保存会话。")
+                ui.text("账号密码登录无需 WebView：内置防水墙求解与 RSA 加密，成功后自动保存会话。首次使用需加载识别模型，稍后会自动缓存加速。")
                     .muted()
                     .text_sm();
             });

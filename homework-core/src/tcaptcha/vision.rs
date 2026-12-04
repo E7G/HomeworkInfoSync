@@ -3,10 +3,50 @@ use crate::tcaptcha::CaptchaError;
 use ab_glyph::{Font, FontArc};
 use image::{GenericImageView, ImageBuffer, Rgb};
 use tract_onnx::prelude::*;
+use std::sync::OnceLock;
+
+type CachedModel = Box<dyn Runnable + Send + Sync>;
+
+static DETECTOR_MODEL: OnceLock<CachedModel> = OnceLock::new();
+static MATCHER_MODEL: OnceLock<CachedModel> = OnceLock::new();
+
+fn detector() -> Result<&'static CachedModel, CaptchaError> {
+    if let Some(model) = DETECTOR_MODEL.get() {
+        return Ok(model);
+    }
+    let model: CachedModel = Box::new(tract_onnx::onnx()
+        .model_for_read(&mut &DETECTOR[..])
+        .map_err(|e| CaptchaError::Solve(format!("YOLO模型: {e}")))?
+        .into_optimized()
+        .map_err(|e| CaptchaError::Solve(format!("YOLO优化: {e}")))?
+        .into_runnable()
+        .map_err(|e| CaptchaError::Solve(format!("YOLO runnable: {e}")))?);
+    Ok(DETECTOR_MODEL.get_or_init(|| model))
+}
+
+fn matcher() -> Result<&'static CachedModel, CaptchaError> {
+    if let Some(model) = MATCHER_MODEL.get() {
+        return Ok(model);
+    }
+    let model: CachedModel = Box::new(tract_onnx::onnx()
+        .model_for_read(&mut &MATCHER[..])
+        .map_err(|e| CaptchaError::Solve(format!("Siamese模型: {e}")))?
+        .into_optimized()
+        .map_err(|e| CaptchaError::Solve(format!("Siamese优化: {e}")))?
+        .into_runnable()
+        .map_err(|e| CaptchaError::Solve(format!("Siamese runnable: {e}")))?);
+    Ok(MATCHER_MODEL.get_or_init(|| model))
+}
 
 const DETECTOR: &[u8] = include_bytes!("data/word_click_detector.onnx");
 const MATCHER: &[u8] = include_bytes!("data/word_click_matcher.onnx");
 const FONT: &[u8] = include_bytes!("data/font.ttf");
+
+/// Load and optimize both ONNX models ahead of the first login.
+pub fn warmup() {
+    let _ = detector();
+    let _ = matcher();
+}
 
 pub fn locate_chars(img_bytes: &[u8], targets: &[char]) -> Result<Vec<(i32, i32)>, CaptchaError> {
     let img = image::load_from_memory(img_bytes)
@@ -29,13 +69,7 @@ pub fn locate_chars(img_bytes: &[u8], targets: &[char]) -> Result<Vec<(i32, i32)
         input[(1 * size * size + y * size + x) as usize] = p[1] as f32 / 255.0;
         input[(y * size + x) as usize] = p[0] as f32 / 255.0;
     }
-    let detect = tract_onnx::onnx()
-        .model_for_read(&mut &DETECTOR[..])
-        .map_err(|e| CaptchaError::Solve(format!("YOLO模型: {}", e)))?
-        .into_optimized()
-        .map_err(|e| CaptchaError::Solve(format!("YOLO优化: {}", e)))?
-        .into_runnable()
-        .map_err(|e| CaptchaError::Solve(format!("YOLO runnable: {}", e)))?;
+    let detect = detector()?;
     let inputs = tract_onnx::prelude::tvec!(tract_onnx::prelude::Tensor::from_shape(
         &[1, 3, 320, 320],
         &input
@@ -94,13 +128,7 @@ pub fn locate_chars(img_bytes: &[u8], targets: &[char]) -> Result<Vec<(i32, i32)
     if kept.is_empty() {
         return Err(CaptchaError::Solve("YOLO未检测到字符".into()));
     }
-    let matcher = tract_onnx::onnx()
-        .model_for_read(&mut &MATCHER[..])
-        .map_err(|e| CaptchaError::Solve(format!("Siamese模型: {}", e)))?
-        .into_optimized()
-        .map_err(|e| CaptchaError::Solve(format!("Siamese优化: {}", e)))?
-        .into_runnable()
-        .map_err(|e| CaptchaError::Solve(format!("Siamese runnable: {}", e)))?;
+    let matcher = matcher()?;
     let font =
         FontArc::try_from_slice(FONT).map_err(|e| CaptchaError::Solve(format!("字体: {}", e)))?;
     let mut result = Vec::new();
@@ -125,7 +153,7 @@ pub fn locate_chars(img_bytes: &[u8], targets: &[char]) -> Result<Vec<(i32, i32)
             let a = prep(&crop);
             let bb = prep(&ref_img);
             let ins = tract_onnx::prelude::tvec!(a.clone().into(), bb.into());
-            if let Ok(o) = tract_onnx::prelude::Runnable::run(&matcher, ins) {
+            if let Ok(o) = matcher.run(ins) {
                 if let Ok(v) = o[0].to_plain_array_view::<f32>() {
                     let s = *v.iter().next().unwrap_or(&-1.0);
                     if s > best.0 {
