@@ -11,6 +11,7 @@
   },
   "yuketang": {
     "enabled": false,
+    "username": "",
     "csrftoken": "",
     "sessionid": "",
     "university_id": "3078"

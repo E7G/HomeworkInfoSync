@@ -64,10 +64,7 @@ fn fetch_platform(i: usize, c: &AppConfig) -> io::Result<Outcome> {
             let c = &c.yuketang;
             let client = YuketangClient::new(&c.csrftoken, &c.sessionid, &c.university_id);
             if !client.is_logged_in() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "请扫码登录",
-                ));
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "请先扫码登录"));
             }
             client.get_homework_for_sync()?
         }

@@ -4,6 +4,8 @@ mod config;
 mod fetch;
 mod log;
 mod models;
+#[cfg(feature = "desktop-tcaptcha")]
+pub mod tcaptcha;
 
 #[macro_export]
 macro_rules! hw_log {

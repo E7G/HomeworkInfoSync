@@ -1,6 +1,6 @@
 [package]
 name = "homework-app"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "HomeworkSync CPU-rendered CPUI desktop app"
 
@@ -11,6 +11,10 @@ path = "src/main.rs"
 [dependencies]
 homework-core = { path = "../homework-core" }
 cpui = { version = "=0.1.3", features = ["png"] }
+
+[features]
+default = ["desktop-tcaptcha"]
+desktop-tcaptcha = ["homework-core/desktop-tcaptcha"]
 
 [build-dependencies]
 winres = "0.1"

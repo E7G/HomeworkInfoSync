@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+mod credentials;
+
 use cpui::{App, Appearance, BaseColor, Bitmap, Color, Options, Theme, Ui, Waker};
 use homework_core::{
     fetch_streaming, homework_headline_counts, load_config, load_homework_cache, render_qr_png,
@@ -10,7 +12,11 @@ use homework_core::{
     Urgency, YuketangClient, PLATFORMS,
 };
 use std::{
-    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -19,7 +25,34 @@ enum Event {
     Platform(PlatformUpdate),
     Done(FetchResult),
     Qr(Vec<u8>),
-    Login(Result<AppConfig, String>),
+    Login(Result<Option<AppConfig>, String>),
+    PasswordLogin(Result<Option<AppConfig>, String>),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RainSession {
+    Missing,
+    Unverified,
+    Verified,
+    Expired,
+}
+
+impl RainSession {
+    fn from_config(config: &AppConfig) -> Self {
+        if config.yuketang.sessionid.is_empty() || config.yuketang.csrftoken.is_empty() {
+            Self::Missing
+        } else {
+            Self::Unverified
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "未登录",
+            Self::Unverified => "已保存会话 · 待验证",
+            Self::Verified => "已登录",
+            Self::Expired => "会话已失效 · 请重新扫码",
+        }
+    }
 }
 const FILTERS: [(&str, &str); 4] = [
     ("pending", "待提交"),
@@ -44,9 +77,12 @@ struct Dashboard {
     log: String,
     rx: Option<Receiver<Event>>,
     syncing: bool,
-    qr_busy: bool,
+    qr_cancel: Option<Arc<AtomicBool>>,
     qr: Option<Bitmap>,
     qr_status: String,
+    rain_session: RainSession,
+    password: String,
+    remember_password: bool,
     first: bool,
     last_attempt: Instant,
     appearance: Appearance,
@@ -55,7 +91,14 @@ struct Dashboard {
 impl Dashboard {
     fn new() -> Self {
         let (items, stamp) = load_homework_cache();
-        let config = load_config();
+        let mut config = load_config();
+        let saved_credentials = credentials::load().ok().flatten();
+        if let Some((username, _)) = &saved_credentials {
+            if config.yuketang.username.is_empty() {
+                config.yuketang.username = username.clone();
+            }
+        }
+        let rain_session = RainSession::from_config(&config);
         Self {
             items,
             draft: config.clone(),
@@ -74,9 +117,14 @@ impl Dashboard {
             log: String::new(),
             rx: None,
             syncing: false,
-            qr_busy: false,
+            qr_cancel: None,
             qr: None,
             qr_status: String::new(),
+            rain_session,
+            password: saved_credentials
+                .map(|(_, password)| password)
+                .unwrap_or_default(),
+            remember_password: false,
             first: true,
             last_attempt: Instant::now(),
             appearance: Appearance::System,
@@ -106,9 +154,10 @@ impl Dashboard {
             wake.wake();
         });
     }
-    fn poll(&mut self) {
+    fn poll(&mut self) -> bool {
         let mut events = Vec::new();
         let mut disconnected = false;
+        let mut sync_after_login = false;
         if let Some(rx) = &self.rx {
             loop {
                 match rx.try_recv() {
@@ -129,6 +178,9 @@ impl Dashboard {
                     self.items.sort_by_key(|h| h.deadline_sort_key());
                     if let Some(i) = PLATFORMS.iter().position(|p| *p == u.platform) {
                         self.failures[i] = u.failed;
+                        if i == 2 && !u.failed && !u.skipped {
+                            self.rain_session = RainSession::Verified;
+                        }
                         self.sources[i] = if u.failed {
                             "失败 · 保留缓存".into()
                         } else if u.skipped {
@@ -155,22 +207,38 @@ impl Dashboard {
                     } else if self.failures.iter().any(|x| *x) {
                         self.last_sync = "部分数据可能来自缓存".into();
                     }
-                    if r.yuketang_session_expired {
-                        self.qr_status = "雨课堂登录失效，请重新扫码".into();
+                    if r.yuketang_session_expired && self.rain_session != RainSession::Missing {
+                        self.rain_session = RainSession::Expired;
+                        self.qr_status = "雨课堂会话已失效，已有作业缓存仍保留。".into();
                     }
                 }
-                Event::Qr(png) => self.qr = Bitmap::from_png(&png).ok(),
-                Event::Login(result) => {
-                    self.qr_busy = false;
+                Event::Qr(png) => {
+                    if self
+                        .qr_cancel
+                        .as_ref()
+                        .is_some_and(|flag| !flag.load(Ordering::Relaxed))
+                    {
+                        self.qr = Bitmap::from_png(&png).ok();
+                        self.qr_status = if self.qr.is_some() {
+                            "请用微信或雨课堂 App 扫码，并在手机上确认。".into()
+                        } else {
+                            "二维码显示失败，请取消后重试。".into()
+                        };
+                    }
+                }
+                Event::Login(result) | Event::PasswordLogin(result) => {
+                    self.qr_cancel = None;
                     self.qr = None;
                     self.rx = None;
                     match result {
-                        Ok(c) => {
-                            self.config = c.clone();
-                            self.draft = c;
-                            self.qr_status = "扫码成功，正在获取作业".into();
-                            self.last_attempt = Instant::now() - REFRESH_INTERVAL;
+                        Ok(Some(c)) => {
+                            self.draft.yuketang = c.yuketang.clone();
+                            self.config = c;
+                            self.rain_session = RainSession::Verified;
+                            self.qr_status = "会话已验证并保存，正在同步作业。".into();
+                            sync_after_login = true;
                         }
+                        Ok(None) => self.qr_status = "扫码已取消，原有会话和缓存未更改。".into(),
                         Err(e) => self.qr_status = e,
                     }
                 }
@@ -179,9 +247,13 @@ impl Dashboard {
         if disconnected && self.rx.is_some() {
             self.rx = None;
             self.syncing = false;
-            self.qr_busy = false;
+            if self.qr_cancel.take().is_some() {
+                self.qr = None;
+                self.qr_status = "登录任务异常退出，请重试。".into();
+            }
             self.status = "后台任务已结束".into();
         }
+        sync_after_login
     }
     fn login(&mut self, wake: Waker) {
         if self.rx.is_some() {
@@ -189,36 +261,95 @@ impl Dashboard {
         }
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        self.qr_busy = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.qr_cancel = Some(Arc::clone(&cancel));
         self.qr = None;
-        self.qr_status = "请使用微信扫描二维码".into();
+        self.qr_status = "正在连接雨课堂，获取登录二维码…".into();
         let mut cfg = self.config.clone();
-        cfg.yuketang.university_id = self.draft.yuketang.university_id.clone();
         thread::spawn(move || {
             let mut client = YuketangClient::new("", "", &cfg.yuketang.university_id);
             let qr_tx = tx.clone();
             let qr_wake = wake.clone();
-            let result = match client.login_qrcode(move |url| {
-                if let Ok(png) = render_qr_png(url) {
-                    let _ = qr_tx.send(Event::Qr(png));
-                    qr_wake.wake();
+            let cancelled = || cancel.load(Ordering::Relaxed);
+            let result = (|| {
+                if !client
+                    .login_qrcode_with_cancel(
+                        move |url| {
+                            if let Ok(png) = render_qr_png(url) {
+                                let _ = qr_tx.send(Event::Qr(png));
+                                qr_wake.wake();
+                            }
+                        },
+                        cancelled,
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(None);
                 }
-            }) {
-                Ok(true) => save_yuketang_session(
+                let verification = client.verify_session();
+                if cancelled() {
+                    return Ok(None);
+                }
+                verification.map_err(|e| format!("扫码完成，但未能验证课程访问：{e}"))?;
+                save_yuketang_session(
                     &mut cfg,
                     client.csrftoken(),
                     client.sessionid(),
                     client.university_id(),
                 )
-                .map(|_| cfg)
-                .map_err(|e| e.to_string()),
-                Ok(false) => Err("登录失败或超时".into()),
-                Err(e) => Err(e.to_string()),
-            };
+                .map_err(|e| format!("会话验证通过，但保存配置失败：{e}"))?;
+                Ok(Some(cfg))
+            })();
             let _ = tx.send(Event::Login(result));
             wake.wake();
         });
     }
+
+    fn login_password(&mut self, wake: Waker) {
+        if self.rx.is_some() {
+            return;
+        }
+        let username = self.draft.yuketang.username.trim().to_string();
+        let password = self.password.clone();
+        let remember = self.remember_password;
+        if username.is_empty() || password.is_empty() {
+            self.qr_status = "请输入手机号/账号和登录密码。".into();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.qr_status = "正在通过账号密码登录长江雨课堂…".into();
+        let mut cfg = self.config.clone();
+        thread::spawn(move || {
+            let mut password = password;
+            let result = (|| {
+                let mut client = YuketangClient::new("", "", &cfg.yuketang.university_id);
+                client
+                    .login_password(&username, &password)
+                    .map_err(|e| e.to_string())?;
+                client.verify_session().map_err(|e| format!("登录成功但会话验证失败：{e}"))?;
+                save_yuketang_session(
+                    &mut cfg,
+                    client.csrftoken(),
+                    client.sessionid(),
+                    client.university_id(),
+                )
+                .map_err(|e| format!("会话验证通过但保存失败：{e}"))?;
+                cfg.yuketang.username = username.clone();
+                if remember {
+                    credentials::save(&username, &password)
+                        .map_err(|e| format!("会话已保存，但记住密码失败：{e}"))?;
+                } else {
+                    let _ = credentials::clear();
+                }
+                credentials::wipe_string(&mut password);
+                Ok(Some(cfg))
+            })();
+            let _ = tx.send(Event::PasswordLogin(result));
+            wake.wake();
+        });
+    }
+
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let (_, pending, _, _) = homework_headline_counts(&self.items);
@@ -531,26 +662,48 @@ impl Dashboard {
             ui.card().children(|ui| {
                 ui.heading("长江雨课堂");
                 ui.checkbox(&mut self.draft.yuketang.enabled, "启用雨课堂");
-                ui.text_input(&mut self.draft.yuketang.university_id)
-                    .placeholder("学校 ID")
+                ui.text(self.rain_session.label()).muted();
+                ui.text_input(&mut self.draft.yuketang.username)
+                    .placeholder("手机号 / 雨课堂账号")
                     .w_fill();
-                ui.text(if self.config.yuketang.sessionid.is_empty() {
-                    "未登录"
-                } else {
-                    "已保存登录凭证"
-                })
-                .muted();
+                ui.text_input(&mut self.password)
+                    .placeholder("雨课堂登录密码")
+                    .password()
+                    .w_fill();
+                ui.checkbox(&mut self.remember_password, "记住密码（DPAPI 加密保存）");
+                if ui
+                    .button("账号密码登录")
+                    .primary()
+                    .disabled(self.rx.is_some())
+                    .clicked()
+                {
+                    self.login_password(ui.waker());
+                }
                 if ui
                     .button("微信扫码登录")
+                    .primary()
                     .disabled(self.rx.is_some())
                     .clicked()
                 {
                     self.login(ui.waker());
                 }
+                if let Some(cancel) = &self.qr_cancel {
+                    if ui.button("取消扫码").disabled(cancel.load(Ordering::Relaxed)).clicked() {
+                        cancel.store(true, Ordering::Relaxed);
+                        self.qr = None;
+                        self.qr_status = "正在取消…".into();
+                    }
+                }
                 if let Some(qr) = &self.qr {
                     ui.image(qr).size(220, 220);
                 }
                 ui.text(&self.qr_status).muted();
+                if ui.button("用浏览器打开官方账号登录").clicked() {
+                    open_link(YuketangClient::LOGIN_URL);
+                }
+                ui.text("账号密码登录无需 WebView：内置防水墙求解与 RSA 加密，成功后自动保存会话。")
+                    .muted()
+                    .text_sm();
             });
             if ui
                 .button("保存配置并同步")
@@ -584,7 +737,9 @@ impl Dashboard {
 }
 impl App for Dashboard {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.poll();
+        if self.poll() {
+            self.refresh(ui.waker());
+        }
         if self.first {
             self.first = false;
             let wake = ui.waker();

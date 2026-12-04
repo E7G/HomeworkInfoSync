@@ -6,10 +6,12 @@ use reqwest::blocking::Client;
 use reqwest_cookie_store::CookieStoreMutex;
 use serde_json::Value;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use tokio::runtime::Runtime;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async, tungstenite::client::IntoClientRequest, tungstenite::Message,
+};
 
 /// Parse API numeric fields that may be JSON numbers or numeric strings.
 fn json_int(v: Option<&Value>) -> Option<i64> {
@@ -81,7 +83,8 @@ pub struct YuketangClient {
 
 impl YuketangClient {
     const PLATFORM: &'static str = "长江雨课堂";
-    pub const SESSION_EXPIRED_MSG: &'static str = "凭证已过期，请重新扫码登录";
+    pub const SESSION_EXPIRED_MSG: &'static str = "凭证已过期，请重新登录";
+    pub const LOGIN_URL: &'static str = "https://changjiang.yuketang.cn/web";
 
     pub fn new(csrftoken: &str, sessionid: &str, university_id: &str) -> Self {
         let jar = Arc::new(CookieStoreMutex::default());
@@ -93,18 +96,14 @@ impl YuketangClient {
             .build()
             .expect("http client");
         let logged_in = !csrftoken.is_empty() && !sessionid.is_empty();
-        let ykt = Self {
+        Self {
             csrftoken: csrftoken.to_string(),
             sessionid: sessionid.to_string(),
             university_id: university_id.to_string(),
             client,
             jar,
             logged_in,
-        };
-        if logged_in {
-            ykt.apply_cookies();
         }
-        ykt
     }
 
     pub fn csrftoken(&self) -> &str {
@@ -123,10 +122,6 @@ impl YuketangClient {
         self.logged_in
     }
 
-    fn apply_cookies(&self) {
-        let _ = self.client.get("https://changjiang.yuketang.cn/web");
-    }
-
     /// Fetch the deployment's `university_id` for the current custom-host portal.
     ///
     /// Regional/cloud deployments (e.g. `changjiang.yuketang.cn`) scope the
@@ -142,6 +137,46 @@ impl YuketangClient {
         data.pointer("/data/university_id")
             .map(|v| v.to_string().trim_matches('"').to_string())
             .filter(|s| !s.is_empty() && s != "null")
+    }
+
+    /// Authenticate with the phone number / Rain Classroom password flow.
+    ///
+    /// The password is used only for this call and is never written to AppConfig.
+    #[cfg(feature = "desktop-tcaptcha")]
+    pub fn login_password(&mut self, username: &str, password: &str) -> io::Result<bool> {
+        let username = username.trim();
+        if username.is_empty() || password.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "请输入手机号/账号和雨课堂登录密码",
+            ));
+        }
+
+        let result =
+            crate::tcaptcha::login_password(username, password).map_err(io::Error::other)?;
+        if !result.success {
+            let detail = if result.msg.trim().is_empty() {
+                format!("服务端状态码 {}", result.status_code)
+            } else {
+                result.msg.trim().to_string()
+            };
+            crate::hw_log!("[长江雨课堂] 账号密码登录失败：{detail}");
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, detail));
+        }
+        if result.csrftoken.is_empty() || result.sessionid.is_empty() {
+            crate::hw_log!("[长江雨课堂] 登录成功响应未包含完整会话凭证");
+            return Err(io::Error::other("登录响应缺少会话凭证"));
+        }
+
+        self.csrftoken = result.csrftoken;
+        self.sessionid = result.sessionid;
+        self.university_id = self
+            .fetch_university_id()
+            .filter(|s| s.parse::<i64>().is_ok_and(|n| n > 0))
+            .unwrap_or_else(|| self.university_id.clone());
+        self.logged_in = true;
+        crate::hw_log!("[长江雨课堂] 手机号密码登录成功，凭证已就绪");
+        Ok(true)
     }
 
     fn api_headers(&self, classroom_id: &str) -> Vec<(&'static str, String)> {
@@ -184,26 +219,38 @@ impl YuketangClient {
         if cancelled() {
             return Ok(false);
         }
-        let _ = self
-            .client
-            .get("https://changjiang.yuketang.cn/web")
-            .send()
-            .map_err(io::Error::other)?;
-
-        let result = Arc::new(Mutex::new(QrLoginResult::default()));
-        let result_ws = Arc::clone(&result);
-        let on_qrcode = Arc::new(on_qrcode);
-        let is_cancelled = &cancelled;
-
         let rt = Runtime::new().map_err(io::Error::other)?;
-        let ok = rt.block_on(async move {
-            let (ws, _) = tokio::time::timeout(
-                StdDuration::from_secs(15),
-                connect_async("wss://changjiang.yuketang.cn/wsapp/"),
-            )
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+        let login_data = rt.block_on(async {
+            let mut request = "wss://changjiang.yuketang.cn/wsapp/"
+                .into_client_request()
+                .map_err(io::Error::other)?;
+            request.headers_mut().insert(
+                "Origin",
+                "https://changjiang.yuketang.cn"
+                    .parse()
+                    .expect("static origin"),
+            );
+            let connect = tokio::time::timeout(StdDuration::from_secs(15), connect_async(request));
+            tokio::pin!(connect);
+            let (ws, _) = loop {
+                if cancelled() {
+                    return Ok(None);
+                }
+                if let Ok(result) =
+                    tokio::time::timeout(StdDuration::from_millis(250), &mut connect).await
+                {
+                    break result
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "连接雨课堂超时，请检查网络后重试",
+                            )
+                        })?
+                        .map_err(|_| {
+                            io::Error::other("无法连接雨课堂扫码服务，请检查网络或使用官网")
+                        })?;
+                }
+            };
             let (mut write, mut read) = ws.split();
 
             write
@@ -219,16 +266,27 @@ impl YuketangClient {
                     .into(),
                 ))
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(|_| io::Error::other("发送扫码登录请求失败，请重试"))?;
 
             let deadline = tokio::time::Instant::now() + StdDuration::from_secs(120);
+            let qr_deadline = tokio::time::Instant::now() + StdDuration::from_secs(15);
+            let mut has_qr = false;
             loop {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() || is_cancelled() {
-                    break;
+                if cancelled() {
+                    return Ok(None);
+                }
+                let remaining = (if has_qr { deadline } else { qr_deadline })
+                    .saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    let message = if has_qr {
+                        "二维码已过期，请重新生成并在微信中确认"
+                    } else {
+                        "雨课堂未返回二维码，请重试或打开官网"
+                    };
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, message));
                 }
                 let Ok(msg) =
-                    tokio::time::timeout(remaining.min(StdDuration::from_millis(750)), read.next())
+                    tokio::time::timeout(remaining.min(StdDuration::from_millis(250)), read.next())
                         .await
                 else {
                     continue;
@@ -247,47 +305,40 @@ impl YuketangClient {
                     | Some(Ok(Message::Binary(_)))
                     | Some(Ok(Message::Frame(_))) => continue,
                     // Close frame, stream end, or a transport error: stop.
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(e)) => return Err(io::Error::other(e)),
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        return Err(io::Error::other("雨课堂扫码连接已断开，请重新生成二维码"));
+                    }
                 };
-                let data: Value = serde_json::from_str(&text).map_err(io::Error::other)?;
-                if let Some(url) = data.get("qrcode").and_then(|v| v.as_str()) {
+                let Ok(data) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if let Some(url) = data
+                    .get("qrcode")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    has_qr = true;
                     on_qrcode(url);
-                    crate::hw_log!("[雨课堂] 请使用微信雨课堂小程序扫描二维码登录");
                 }
-                if data.get("subscribe_status").and_then(|v| v.as_bool()) == Some(true) {
-                    let mut guard = result_ws.lock().unwrap();
-                    guard.success = true;
-                    guard.user_id = data.get("UserID").and_then(value_to_id_string);
-                    guard.auth = data
-                        .get("Auth")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    let name = data.get("Name").and_then(|v| v.as_str()).unwrap_or("");
-                    let school = data.get("School").and_then(|v| v.as_str()).unwrap_or("");
-                    crate::hw_log!("[雨课堂] 扫码登录成功！姓名: {name}，学校: {school}");
-                    break;
+                if let Some(login) = QrLoginResult::from_message(&data)? {
+                    return Ok(Some(login));
                 }
             }
-            Ok::<(), io::Error>(())
-        });
-
-        if ok.is_err() {
-            crate::hw_log!("[雨课堂] WebSocket 连接失败");
+        })?;
+        let Some(login_data) = login_data else {
+            return Ok(false);
+        };
+        if cancelled() {
             return Ok(false);
         }
 
-        let login_data = result.lock().unwrap().clone();
-        if !login_data.success || cancelled() {
-            crate::hw_log!("[雨课堂] 扫码登录超时或失败");
-            return Ok(false);
-        }
-
-        let uv_id = self
+        self.university_id = self
             .fetch_university_id()
             .filter(|s| s.parse::<i64>().is_ok_and(|n| n > 0))
             .unwrap_or_else(|| self.university_id.clone());
-        self.university_id = uv_id.clone();
+        if cancelled() {
+            return Ok(false);
+        }
 
         // The WeChat scan login session is issued by `/pc/web_login`, which
         // exchanges the WebSocket `UserID`/`Auth` for csrftoken/sessionid
@@ -310,23 +361,27 @@ impl YuketangClient {
             .header("Referer", "https://changjiang.yuketang.cn/")
             .body(body.to_string())
             .send()
-            .map_err(io::Error::other)?;
+            .map_err(|_| io::Error::other("扫码后未能连接雨课堂获取会话，请检查网络后重试"))?;
         let status = resp.status();
-        self.load_cookies_from_response(&resp);
         if !status.is_success() {
-            crate::hw_log!("[雨课堂] 登录凭证获取失败");
-            return Ok(false);
+            return Err(io::Error::other(format!(
+                "雨课堂未签发会话（HTTP {status}），请重新扫码"
+            )));
         }
+        self.load_cookies_from_response(&resp);
 
         if self.csrftoken.is_empty() || self.sessionid.is_empty() {
             self.load_cookies_from_jar();
         }
         if self.csrftoken.is_empty() || self.sessionid.is_empty() {
-            crate::hw_log!("[雨课堂] 登录凭证为空，保存失败");
+            return Err(io::Error::other(
+                "扫码已确认，但雨课堂未返回完整会话，请重新扫码",
+            ));
+        }
+        if cancelled() {
             return Ok(false);
         }
         self.logged_in = true;
-        crate::hw_log!("[雨课堂] 登录凭证获取成功");
         Ok(true)
     }
 
@@ -367,7 +422,7 @@ impl YuketangClient {
         let Ok(store) = self.jar.lock() else {
             return;
         };
-        for cookie in store.iter_any() {
+        for cookie in store.iter_unexpired() {
             match cookie.name() {
                 "csrftoken" => self.csrftoken = cookie.value().to_string(),
                 "sessionid" => self.sessionid = cookie.value().to_string(),
@@ -389,17 +444,37 @@ impl YuketangClient {
         DateTime::from_timestamp(val, 0).map(|dt| dt.with_timezone(&Local).naive_local())
     }
 
-    fn is_session_expired(status: reqwest::StatusCode, data: &Value) -> bool {
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return true;
+    fn check_http_status(status: reqwest::StatusCode) -> io::Result<()> {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                Self::SESSION_EXPIRED_MSG,
+            ))
+        } else if !status.is_success() {
+            Err(io::Error::other(format!(
+                "雨课堂请求失败（HTTP {}）",
+                status.as_u16()
+            )))
+        } else {
+            Ok(())
         }
-        if json_int(data.get("errcode")).is_some_and(|c| c != 0) {
-            return true;
+    }
+
+    fn check_api_body(data: &Value) -> io::Result<()> {
+        match json_int(data.get("errcode")) {
+            Some(code) if code == 401 || (401000..402000).contains(&code) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                Self::SESSION_EXPIRED_MSG,
+            )),
+            Some(code) if code != 0 => Err(io::Error::other(format!("雨课堂返回错误（{code}）"))),
+            _ => Ok(()),
         }
-        if let Some(msg) = data.get("errmsg").and_then(|v| v.as_str()) {
-            return !msg.eq_ignore_ascii_case("success");
-        }
-        false
+    }
+
+    /// Check that the newly exchanged cookies can actually read the course list,
+    /// including for a valid user with no active classes.
+    pub fn verify_session(&self) -> io::Result<()> {
+        self.get_courses().map(|_| ())
     }
 
     fn get_courses(&self) -> io::Result<Vec<YktCourse>> {
@@ -409,21 +484,9 @@ impl YuketangClient {
             req = req.header(k, v);
         }
         let resp = req.send().map_err(io::Error::other)?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                Self::SESSION_EXPIRED_MSG,
-            ));
-        }
-        let resp = resp.error_for_status().map_err(io::Error::other)?;
+        Self::check_http_status(resp.status())?;
         let data: Value = resp.json().map_err(io::Error::other)?;
-        if Self::is_session_expired(status, &data) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                Self::SESSION_EXPIRED_MSG,
-            ));
-        }
+        Self::check_api_body(&data)?;
         let now = Local::now().naive_local();
         let mut courses = Vec::new();
         let list = data
@@ -501,20 +564,11 @@ impl YuketangClient {
                         return Ok(Vec::new());
                     }
                 };
-                let status = resp.status();
-                if status == reqwest::StatusCode::UNAUTHORIZED
-                    || status == reqwest::StatusCode::FORBIDDEN
-                {
+                if let Err(e) = Self::check_http_status(resp.status()) {
                     if require_complete {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            Self::SESSION_EXPIRED_MSG,
-                        ));
+                        return Err(e);
                     }
                     return Ok(Vec::new());
-                }
-                if require_complete && !status.is_success() {
-                    return Err(io::Error::other("雨课堂获取课程作业失败"));
                 }
                 let data: Value = match resp.json() {
                     Ok(v) => v,
@@ -527,18 +581,22 @@ impl YuketangClient {
                         return Ok(Vec::new());
                     }
                 };
-                if require_complete && Self::is_session_expired(status, &data) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        Self::SESSION_EXPIRED_MSG,
-                    ));
+                if let Err(e) = Self::check_api_body(&data) {
+                    return if require_complete {
+                        Err(e)
+                    } else {
+                        Ok(Vec::new())
+                    };
                 }
-                for act in data
-                    .pointer("/data/activities")
-                    .and_then(|v| v.as_array())
-                    .into_iter()
-                    .flatten()
-                {
+                let Some(activities) = data.pointer("/data/activities").and_then(Value::as_array)
+                else {
+                    return if require_complete {
+                        Err(io::Error::other("雨课堂作业列表格式异常"))
+                    } else {
+                        Ok(Vec::new())
+                    };
+                };
+                for act in activities {
                     let submitted = yuketang_is_submitted(act);
                     let title = act
                         .get("title")
@@ -598,11 +656,31 @@ impl YuketangClient {
     }
 }
 
-#[derive(Clone, Default)]
 struct QrLoginResult {
-    success: bool,
-    user_id: Option<String>,
-    auth: Option<String>,
+    user_id: String,
+    auth: String,
+}
+
+impl QrLoginResult {
+    fn from_message(data: &Value) -> io::Result<Option<Self>> {
+        if data.get("subscribe_status").and_then(Value::as_bool) != Some(true) {
+            return Ok(None);
+        }
+        let user_id = data.get("UserID").and_then(value_to_id_string);
+        let auth = data
+            .get("Auth")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        match (user_id, auth) {
+            (Some(user_id), Some(auth)) => Ok(Some(Self {
+                user_id,
+                auth: auth.to_owned(),
+            })),
+            _ => Err(io::Error::other(
+                "扫码已确认，但雨课堂未返回授权信息，请重试",
+            )),
+        }
+    }
 }
 
 struct YktCourse {
@@ -626,6 +704,76 @@ pub fn render_qr_png(url: &str) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn session_expiry_is_distinct_from_service_failure() {
+        assert_eq!(
+            YuketangClient::check_http_status(reqwest::StatusCode::UNAUTHORIZED)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            YuketangClient::check_api_body(&json!({"errcode": "401002"}))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            YuketangClient::check_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Other
+        );
+        assert_eq!(
+            YuketangClient::check_api_body(&json!({"errcode": 500001, "errmsg": "Unavailable"}))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Other
+        );
+        assert!(
+            YuketangClient::check_api_body(&json!({"errcode": 0, "data": {"list": []}})).is_ok()
+        );
+    }
+
+    #[test]
+    fn scan_needs_a_confirmed_message_with_an_authorization_grant() {
+        assert!(
+            QrLoginResult::from_message(&json!({"subscribe_status": false}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            QrLoginResult::from_message(&json!({"subscribe_status": true, "UserID": 12})).is_err()
+        );
+        assert!(QrLoginResult::from_message(
+            &json!({"subscribe_status": true, "UserID": 12, "Auth": "test-grant"})
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    #[test]
+    #[ignore = "contacts the official QR service without authenticating"]
+    fn official_qr_can_be_rendered_before_user_confirmation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let rendered = Arc::new(AtomicBool::new(false));
+        let callback_flag = Arc::clone(&rendered);
+        let mut client = YuketangClient::new("", "", "");
+        let result = client
+            .login_qrcode_with_cancel(
+                move |payload| {
+                    if render_qr_png(payload).is_ok() {
+                        callback_flag.store(true, Ordering::Relaxed);
+                    }
+                },
+                || rendered.load(Ordering::Relaxed),
+            )
+            .expect("official QR bootstrap");
+        assert!(!result);
+        assert!(rendered.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn status_not_submitted_is_pending() {

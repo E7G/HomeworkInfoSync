@@ -27,6 +27,9 @@ pub struct KetangpaiConfig {
 pub struct YuketangConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Login identifier (phone number or Rain Classroom account); password is never persisted.
+    #[serde(default)]
+    pub username: String,
     #[serde(default)]
     pub csrftoken: String,
     #[serde(default)]
@@ -53,6 +56,7 @@ impl Default for YuketangConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            username: String::new(),
             csrftoken: String::new(),
             sessionid: String::new(),
             university_id: default_university_id(),
@@ -110,14 +114,15 @@ fn config_candidates() -> Vec<PathBuf> {
     paths.push(app_dir().join("config.json"));
 
     let mut seen = HashSet::new();
-    paths.into_iter().filter(|p| seen.insert(p.clone())).collect()
+    paths
+        .into_iter()
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
 }
 
 /// First existing `config.json` on the search path, if any.
 pub fn resolve_config_path() -> Option<PathBuf> {
-    config_candidates()
-        .into_iter()
-        .find(|p| p.is_file())
+    config_candidates().into_iter().find(|p| p.is_file())
 }
 
 /// Path used for load/save: existing file, or `config.json` next to the executable.

@@ -24,7 +24,11 @@ fn print_reminder(homework_list: &[HomeworkItem]) {
 
     println!("\n{}", "=".repeat(70));
     println!("  作业提醒");
-    println!("  待完成: {} / 总计: {}", pending.len(), homework_list.len());
+    println!(
+        "  待完成: {} / 总计: {}",
+        pending.len(),
+        homework_list.len()
+    );
     println!("{}\n", "=".repeat(70));
 
     if pending.is_empty() {

@@ -4,9 +4,26 @@ version = "0.2.0"
 edition = "2021"
 description = "Multi-platform homework fetch core for HomeworkSync"
 
+[features]
+default = []
+desktop-tcaptcha = [
+    "dep:rquickjs",
+    "dep:md-5",
+    "dep:rsa",
+    "dep:base64",
+    "dep:rand",
+    "dep:tract-onnx",
+    "dep:ab_glyph",
+]
+
 [[bin]]
 name = "homework-remind"
 path = "src/bin/remind.rs"
+
+[[bin]]
+name = "tcaptcha-test"
+path = "src/bin/tcaptcha_test.rs"
+required-features = ["desktop-tcaptcha"]
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
@@ -16,6 +33,7 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = [
     "blocking",
     "cookies",
+    "gzip",
     "json",
     "rustls-tls",
 ] }
@@ -26,5 +44,13 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 url = "2"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 reqwest_cookie_store = "0.8"
+
+rquickjs = { version = "0.15", optional = true }
+md-5 = { version = "0.10", optional = true }
+rsa = { version = "0.9", optional = true }
+base64 = { version = "0.22", optional = true }
+rand = { version = "0.8", optional = true }
+tract-onnx = { version = "0.23", optional = true }
+ab_glyph = { version = "0.2", optional = true }
