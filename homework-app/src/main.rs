@@ -3,13 +3,14 @@
     windows_subsystem = "windows"
 )]
 
-mod credentials;
+#[cfg(windows)]
+mod clipboard;
 
 use cpui::{App, Appearance, BaseColor, Bitmap, Color, Options, Theme, Ui, Waker};
 use homework_core::{
-    fetch_streaming, homework_headline_counts, load_config, load_homework_cache, render_qr_png,
-    save_config, save_yuketang_session, AppConfig, FetchResult, HomeworkItem, PlatformUpdate,
-    Urgency, YuketangClient, PLATFORMS,
+    fetch_streaming, homework_headline_counts, load_desktop_config, load_homework_cache,
+    render_qr_png, save_config, save_yuketang_session, AppConfig, FetchResult, HomeworkItem,
+    PlatformUpdate, Urgency, YuketangClient, PLATFORMS,
 };
 use std::{
     sync::{
@@ -84,6 +85,8 @@ struct Dashboard {
     rain_session: RainSession,
     password: String,
     remember_password: bool,
+    config_notice: Option<String>,
+    copy_notice: String,
     login_started: Option<Instant>,
     first: bool,
     last_attempt: Instant,
@@ -93,14 +96,12 @@ struct Dashboard {
 impl Dashboard {
     fn new() -> Self {
         let (items, stamp) = load_homework_cache();
-        let mut config = load_config();
-        let saved_credentials = credentials::load().ok().flatten();
-        if let Some((username, _)) = &saved_credentials {
-            if config.yuketang.username.is_empty() {
-                config.yuketang.username = username.clone();
-            }
-        }
+        let (config, config_notice) = load_desktop_config().unwrap_or_else(|e| {
+            (AppConfig::default(), Some(format!("无法读取配置，原文件未更改：{e}")))
+        });
         let rain_session = RainSession::from_config(&config);
+        let password = config.yuketang.password.clone();
+        let remember_password = !password.is_empty();
         std::thread::spawn(homework_core::tcaptcha::vision::warmup);
         Self {
             items,
@@ -124,10 +125,10 @@ impl Dashboard {
             qr: None,
             qr_status: String::new(),
             rain_session,
-            password: saved_credentials
-                .map(|(_, password)| password)
-                .unwrap_or_default(),
-            remember_password: false,
+            password,
+            remember_password,
+            config_notice,
+            copy_notice: String::new(),
             login_started: None,
             first: true,
             last_attempt: Instant::now(),
@@ -241,6 +242,9 @@ impl Dashboard {
                     match result {
                         Ok(Some(c)) => {
                             self.draft.yuketang = c.yuketang.clone();
+                            wipe_password(&mut self.password);
+                            self.password.clone_from(&c.yuketang.password);
+                            self.remember_password = !self.password.is_empty();
                             self.config = c;
                             self.rain_session = RainSession::Verified;
                             self.qr_status = "会话已验证并保存，正在同步作业。".into();
@@ -274,6 +278,7 @@ impl Dashboard {
         self.qr = None;
         self.qr_status = "正在连接雨课堂，获取登录二维码…".into();
         let mut cfg = self.config.clone();
+        cfg.yuketang.enabled = self.draft.yuketang.enabled;
         thread::spawn(move || {
             let mut client = YuketangClient::new("", "", &cfg.yuketang.university_id);
             let qr_tx = tx.clone();
@@ -318,17 +323,18 @@ impl Dashboard {
             return;
         }
         let username = self.draft.yuketang.username.trim().to_string();
-        let password = self.password.clone();
         let remember = self.remember_password;
-        if username.is_empty() || password.is_empty() {
+        if username.is_empty() || self.password.is_empty() {
             self.qr_status = "请输入手机号/账号和登录密码。".into();
             return;
         }
+        let password = self.password.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.login_started = Some(Instant::now());
         self.qr_status = "正在准备登录…".into();
         let mut cfg = self.config.clone();
+        cfg.yuketang.enabled = self.draft.yuketang.enabled;
         let progress_tx = tx.clone();
         let progress_wake = wake.clone();
         let started = Instant::now();
@@ -344,6 +350,11 @@ impl Dashboard {
                     })
                     .map_err(|e| e.to_string())?;
                 client.verify_session().map_err(|e| format!("登录成功但会话验证失败：{e}"))?;
+                cfg.yuketang.username = username;
+                wipe_password(&mut cfg.yuketang.password);
+                if remember {
+                    cfg.yuketang.password.clone_from(&password);
+                }
                 save_yuketang_session(
                     &mut cfg,
                     client.csrftoken(),
@@ -351,16 +362,9 @@ impl Dashboard {
                     client.university_id(),
                 )
                 .map_err(|e| format!("会话验证通过但保存失败：{e}"))?;
-                cfg.yuketang.username = username.clone();
-                if remember {
-                    credentials::save(&username, &password)
-                        .map_err(|e| format!("会话已保存，但记住密码失败：{e}"))?;
-                } else {
-                    let _ = credentials::clear();
-                }
-                credentials::wipe_string(&mut password);
                 Ok(Some(cfg))
             })();
+            wipe_password(&mut password);
             let _ = tx.send(Event::PasswordLogin(result));
             wake.wake();
         });
@@ -653,6 +657,17 @@ impl Dashboard {
 
     fn settings(&mut self, ui: &mut Ui<'_>) {
         ui.scroll().fill().gap(12).children(|ui| {
+            ui.heading("账号管理");
+            #[cfg(windows)]
+            ui.text("保存时用当前 Windows 用户加密账号、密码和会话。复制使用系统剪贴板。")
+                .muted()
+                .text_sm();
+            if let Some(notice) = &self.config_notice {
+                ui.text(notice).w_fill();
+            }
+            if !self.copy_notice.is_empty() {
+                ui.text(&self.copy_notice).muted().text_sm();
+            }
             ui.card().children(|ui| {
                 ui.heading("超星 / 学习通");
                 ui.checkbox(&mut self.draft.chaoxing.enabled, "启用超星");
@@ -663,6 +678,13 @@ impl Dashboard {
                     .placeholder("密码")
                     .password()
                     .w_fill();
+                copy_login(
+                    ui,
+                    &self.draft.chaoxing.user,
+                    &self.draft.chaoxing.password,
+                    "超星",
+                    &mut self.copy_notice,
+                );
             });
             ui.card().children(|ui| {
                 ui.heading("课堂派");
@@ -674,19 +696,38 @@ impl Dashboard {
                     .placeholder("密码")
                     .password()
                     .w_fill();
+                copy_login(
+                    ui,
+                    &self.draft.ketangpai.email,
+                    &self.draft.ketangpai.password,
+                    "课堂派",
+                    &mut self.copy_notice,
+                );
             });
             ui.card().children(|ui| {
                 ui.heading("长江雨课堂");
                 ui.checkbox(&mut self.draft.yuketang.enabled, "启用雨课堂");
                 ui.text(self.rain_session.label()).muted();
+                let old_name = self.draft.yuketang.username.clone();
                 ui.text_input(&mut self.draft.yuketang.username)
                     .placeholder("手机号 / 雨课堂账号")
                     .w_fill();
+                if self.draft.yuketang.username != old_name {
+                    wipe_password(&mut self.password);
+                }
                 ui.text_input(&mut self.password)
                     .placeholder("雨课堂登录密码")
                     .password()
                     .w_fill();
-                ui.checkbox(&mut self.remember_password, "记住密码（DPAPI 加密保存）");
+                copy_login(
+                    ui,
+                    &self.draft.yuketang.username,
+                    &self.password,
+                    "雨课堂",
+                    &mut self.copy_notice,
+                );
+                #[cfg(windows)]
+                ui.checkbox(&mut self.remember_password, "在此 Windows 账号下记住密码");
                 if ui
                     .button("账号密码登录")
                     .primary()
@@ -733,18 +774,31 @@ impl Dashboard {
                 .disabled(self.rx.is_some())
                 .clicked()
             {
-                match save_config(&self.draft) {
+                let mut next = self.draft.clone();
+                next.yuketang.username = next.yuketang.username.trim().to_owned();
+                if next.yuketang.username != self.config.yuketang.username {
+                    next.yuketang.csrftoken.clear();
+                    next.yuketang.sessionid.clear();
+                }
+                wipe_password(&mut next.yuketang.password);
+                if self.remember_password && !next.yuketang.username.is_empty() {
+                    next.yuketang.password.clone_from(&self.password);
+                }
+                match save_config(&next) {
                     Ok(()) => {
-                        if self.config.chaoxing.user != self.draft.chaoxing.user {
+                        if self.config.chaoxing.user != next.chaoxing.user {
                             self.items.retain(|h| h.platform != PLATFORMS[0]);
                         }
-                        if self.config.ketangpai.email != self.draft.ketangpai.email {
+                        if self.config.ketangpai.email != next.ketangpai.email {
                             self.items.retain(|h| h.platform != PLATFORMS[1]);
                         }
-                        if self.config.yuketang.sessionid != self.draft.yuketang.sessionid {
+                        if self.config.yuketang.sessionid != next.yuketang.sessionid {
                             self.items.retain(|h| h.platform != PLATFORMS[2]);
+                            self.rain_session = RainSession::from_config(&next);
                         }
-                        self.config = self.draft.clone();
+                        self.config_notice = None;
+                        self.draft = next.clone();
+                        self.config = next;
                         self.page = 0;
                         self.refresh(ui.waker());
                     }
@@ -757,6 +811,47 @@ impl Dashboard {
         });
     }
 }
+
+fn copy_login(ui: &mut Ui<'_>, account: &str, password: &str, platform: &str, notice: &mut String) {
+    ui.row().gap(8).children(|ui| {
+        if ui
+            .button("复制账号")
+            .small()
+            .disabled(account.is_empty())
+            .clicked()
+        {
+            copy_credential(ui, account, platform, "账号", notice);
+        }
+        if ui
+            .button("复制密码")
+            .small()
+            .disabled(password.is_empty())
+            .clicked()
+        {
+            copy_credential(ui, password, platform, "密码", notice);
+        }
+    });
+}
+
+fn copy_credential(_ui: &mut Ui<'_>, text: &str, platform: &str, field: &str, notice: &mut String) {
+    #[cfg(windows)]
+    if clipboard::copy_credential(text).is_none() {
+        *notice = format!("复制{platform}{field}失败，请重试。");
+        return;
+    }
+    #[cfg(not(windows))]
+    _ui.copy_text(text);
+    *notice = format!("已复制{platform}{field}");
+}
+
+fn wipe_password(password: &mut String) {
+    // SAFETY: replacing bytes with zeros preserves valid UTF-8.
+    for byte in unsafe { password.as_bytes_mut() } {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    password.clear();
+}
+
 impl App for Dashboard {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if self.poll() {

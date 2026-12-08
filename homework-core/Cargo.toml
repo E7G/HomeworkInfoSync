@@ -10,7 +10,6 @@ desktop-tcaptcha = [
     "dep:rquickjs",
     "dep:md-5",
     "dep:rsa",
-    "dep:base64",
     "dep:rand",
     "dep:tract-onnx",
     "dep:ab_glyph",
@@ -50,7 +49,7 @@ reqwest_cookie_store = "0.8"
 rquickjs = { version = "0.15", optional = true }
 md-5 = { version = "0.10", optional = true }
 rsa = { version = "0.9", optional = true }
-base64 = { version = "0.22", optional = true }
+base64 = "0.22"
 rand = { version = "0.8", optional = true }
 tract-onnx = { version = "0.23", optional = true }
 ab_glyph = { version = "0.2", optional = true }

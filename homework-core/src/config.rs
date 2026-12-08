@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+#[cfg(not(windows))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -27,9 +28,12 @@ pub struct KetangpaiConfig {
 pub struct YuketangConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// Login identifier (phone number or Rain Classroom account); password is never persisted.
+    /// Login identifier (phone number or Rain Classroom account).
     #[serde(default)]
     pub username: String,
+    /// Only persisted inside the Windows DPAPI envelope when explicitly remembered.
+    #[serde(skip)]
+    pub password: String,
     #[serde(default)]
     pub csrftoken: String,
     #[serde(default)]
@@ -57,6 +61,7 @@ impl Default for YuketangConfig {
         Self {
             enabled: false,
             username: String::new(),
+            password: String::new(),
             csrftoken: String::new(),
             sessionid: String::new(),
             university_id: default_university_id(),
@@ -131,40 +136,40 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load_config() -> AppConfig {
-    let path = match resolve_config_path() {
-        Some(p) => p,
-        None => return AppConfig::default(),
+    load_config_checked().unwrap_or_default()
+}
+
+pub fn load_desktop_config() -> std::io::Result<(AppConfig, Option<String>)> {
+    #[cfg(windows)]
+    return windows_storage::load_and_migrate(&config_path());
+    #[cfg(not(windows))]
+    load_config_checked().map(|config| (config, None))
+}
+
+fn load_config_checked() -> std::io::Result<AppConfig> {
+    let Some(path) = resolve_config_path() else {
+        return Ok(AppConfig::default());
     };
-    match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => AppConfig::default(),
-    }
+    #[cfg(windows)]
+    return windows_storage::read(&path).map(|(config, _encrypted)| config);
+    #[cfg(not(windows))]
+    serde_json::from_str(&fs::read_to_string(path)?).map_err(std::io::Error::other)
 }
 
 pub fn save_config(cfg: &AppConfig) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
     let path = config_path();
-    clear_readonly(&path);
-    fs::write(path, text)
-}
-
-/// Clear a read-only attribute before writing.
-///
-/// A `config.json` shipped in a release archive can land on disk read-only
-/// (Windows preserves the zip entry's attribute). `fs::write` then fails with
-/// "access denied" and a freshly scanned QR session is silently lost, so the
-/// next launch reloads the stale credentials and reports them as expired.
-/// Best-effort: ignore errors and let the subsequent write surface any real
-/// permission problem.
-fn clear_readonly(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
-        }
+    #[cfg(windows)]
+    return windows_storage::save(&path, cfg);
+    #[cfg(not(windows))]
+    {
+        let text = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
+        fs::write(path, text)
     }
 }
+
+#[cfg(windows)]
+#[path = "config_windows.rs"]
+mod windows_storage;
 
 impl AppConfig {
     pub fn should_auto_refresh(&self) -> bool {
