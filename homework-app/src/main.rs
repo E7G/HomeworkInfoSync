@@ -856,10 +856,60 @@ fn open_link(url: &str) {
         return;
     }
     #[cfg(windows)]
-    let _ = std::process::Command::new("rundll32.exe")
-        .arg("url.dll,FileProtocolHandler")
-        .arg(url)
-        .spawn();
+    {
+        use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+
+        // Use the ShellExecuteEx API directly instead of starting rundll32.exe.
+        // SEE_MASK_NO_CONSOLE prevents a console window if the registered URL
+        // handler happens to be a console-subsystem application.
+        #[repr(C)]
+        struct ShellExecuteInfoW {
+            cb_size: u32,
+            f_mask: u32,
+            hwnd: *mut std::ffi::c_void,
+            lp_verb: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show: i32,
+            h_inst_app: *mut std::ffi::c_void,
+            lp_id_list: *mut std::ffi::c_void,
+            lp_class: *const u16,
+            hkey_class: *mut std::ffi::c_void,
+            dw_hot_key: u32,
+            h_icon: *mut std::ffi::c_void,
+            h_process: *mut std::ffi::c_void,
+        }
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+        }
+
+        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        let mut info = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: 0x0000_8400, // SEE_MASK_NO_CONSOLE | SEE_MASK_FLAG_NO_UI
+            hwnd: std::ptr::null_mut(),
+            lp_verb: verb.as_ptr(),
+            lp_file: file.as_ptr(),
+            lp_parameters: std::ptr::null(),
+            lp_directory: std::ptr::null(),
+            n_show: 1, // SW_SHOWNORMAL
+            h_inst_app: std::ptr::null_mut(),
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: std::ptr::null_mut(),
+            dw_hot_key: 0,
+            h_icon: std::ptr::null_mut(),
+            h_process: std::ptr::null_mut(),
+        };
+
+        unsafe {
+            let _ = ShellExecuteExW(&mut info);
+        }
+    }
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "macos")]
