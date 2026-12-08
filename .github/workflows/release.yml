@@ -118,6 +118,8 @@ jobs:
         run: |
           $stage = (New-Item -ItemType Directory -Path dist/stage -Force).FullName
           Copy-Item target/release/HomeworkSync.exe, config.example.json, icon.ico, LICENSE -Destination $stage
+          $tractLicenses = (New-Item -ItemType Directory -Path "$stage/tract-licenses" -Force).FullName
+          Copy-Item vendor/tract-linalg/LICENSE, vendor/tract-linalg/LICENSE-MIT, vendor/tract-linalg/LICENSE-APACHE -Destination $tractLicenses
           Compress-Archive -Path "$stage/*" -DestinationPath dist/HomeworkSync-win64.zip -CompressionLevel Optimal
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

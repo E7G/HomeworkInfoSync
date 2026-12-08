@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "homework-app"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "cpui",
  "homework-core",
@@ -4440,8 +4440,6 @@ dependencies = [
 [[package]]
 name = "tract-linalg"
 version = "0.23.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fd17d8527b69a6f2c17ccd027dd84329770099e2cb46746459ee42e42806972"
 dependencies = [
  "byteorder",
  "cc",
@@ -4459,6 +4457,7 @@ dependencies = [
  "pastey",
  "tract-data",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

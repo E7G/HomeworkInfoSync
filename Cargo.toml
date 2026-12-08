@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["homework-core", "homework-app", "homework-android/native"]
+exclude = ["vendor/tract-linalg"]
+
+[patch.crates-io]
+# tract 0.23.11 spawns wmic.exe while warming up the desktop login models.
+tract-linalg = { path = "vendor/tract-linalg" }
 
 [profile.release]
 lto = true
